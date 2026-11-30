@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	dynatrace "github.com/Dynatrace/openfeature-provider-go"
 	"github.com/Dynatrace/openfeature-provider-go/internal"
@@ -39,6 +41,8 @@ const (
 	stateTimeout = 2 * time.Second
 	// slack added when sleeping to a tick boundary, so the tick has fired by the time we look
 	tickMargin = 500 * time.Millisecond
+	// how long before a tick boundary a re-fetch is requested, so it is still running when the tick fires
+	shortlyBefore = 500 * time.Millisecond
 	// cap on waiting for expected requests; a fetch is at most two bounded attempts
 	countTimeout = 3 * requestTimeout
 	// how long an exact request count must keep holding, so a stray extra request still fails
@@ -97,7 +101,7 @@ func TestE2E(t *testing.T) {
 			TestingT: t,
 			// SSE groups are enabled as the provider gains the behaviour they exercise; single-flight needs
 			// an SSE-triggered re-fetch
-			Tags: "~@single-flight && ~@sse,@discovery,@connect",
+			Tags: "~@sse,@discovery,@connect",
 		},
 	}
 	if suite.Run() != 0 {
@@ -111,6 +115,8 @@ type scenario struct {
 	client  *openfeature.Client
 	sdkKey  string
 	options []dynatrace.ProviderOption
+	// the registered provider, for the steps that reach into it
+	provider *dynatrace.DynatraceProvider
 
 	initError error
 	// baseline for "further request" counts, reset by every clock-advancing step
@@ -380,10 +386,38 @@ func (s *scenario) theRetryAfterWindowExpires() error {
 	return nil
 }
 
-// Pending: emit a refetchConfig event via POST /__control__/sse/emit shortly before the next poll tick,
-// once the provider has an SSE client
+// The scenario's config advertises no stream, and connecting one would switch the provider to the SSE-connected
+// cadence, which this scenario exists to measure. So the re-fetch is requested as the SSE handler would.
 func (s *scenario) anSSERefetchIsTriggeredShortlyBeforeTheNextPollTick() error {
-	return godog.ErrPending
+	sleepUntil(s.computeNextTickAtMs() - shortlyBefore.Milliseconds())
+	before := totalRequests()
+	if err := s.requestOutOfBandFetch(); err != nil {
+		return err
+	}
+	// the re-fetch runs on the poller goroutine, so wait for its request to reach the CDN; otherwise it lands
+	// after the next step takes its baseline and is miscounted as the contended tick's
+	if err := waitFor(shortlyBefore, func() bool { return totalRequests() > before }); err != nil {
+		return errors.New("the re-fetch made no CDN request")
+	}
+	return nil
+}
+
+// requestOutOfBandFetch asks the provider's poller for a fetch outside its cadence. The poller is unexported and
+// this is a separate package, so it is read by reflection.
+func (s *scenario) requestOutOfBandFetch() error {
+	if s.provider == nil {
+		return errors.New("provider has not been initialized")
+	}
+	field := reflect.ValueOf(s.provider).Elem().FieldByName("poller")
+	if !field.IsValid() {
+		return errors.New("provider has no poller field")
+	}
+	poller, ok := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Interface().(*internal.Poller)
+	if !ok || poller == nil {
+		return errors.New("provider has no running poller")
+	}
+	poller.RequestOutOfBandFetch(0, false)
+	return nil
 }
 
 // THEN
@@ -610,6 +644,7 @@ func (s *scenario) registerProviderWithSDK() error {
 	if err != nil {
 		return err
 	}
+	s.provider = provider
 	return openfeature.SetNamedProviderAndWait(s.domain, provider)
 }
 

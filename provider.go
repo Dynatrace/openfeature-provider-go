@@ -291,7 +291,7 @@ func (p *DynatraceProvider) ensureSSEStarted(body string) {
 func (p *DynatraceProvider) onSSEConnected() {
 	slog.Info("sse connected; fetching to catch up")
 	p.sseConnected.Store(true)
-	p.poller.Trigger()
+	p.poller.RequestOutOfBandFetch(0, false)
 }
 
 // sseHTTPClient returns the injected HTTP client without its timeout, which would cut the long-lived stream.
@@ -325,8 +325,8 @@ func (p *DynatraceProvider) startBackgroundLoops() {
 
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	p.pollCancel = pollCancel
-	// ticks use TryFetch: a tick contending with an in-flight fetch is skipped, not queued (providers.md 2.1.1)
-	p.poller = internal.NewPoller(p.fetcher.TryFetch, p.fetcher.Fetch, p.successChan, p.failureChan, p.pollInterval)
+	p.poller = internal.NewPoller(p.fetcher.TryFetch, p.fetcher.IsNewerThanCommitted, p.successChan, p.failureChan,
+		p.pollInterval)
 	p.pollDoneChan = p.poller.Start(pollCtx)
 
 	metricsCtx, metricsCancel := context.WithCancel(context.Background())
@@ -559,11 +559,11 @@ func (p *DynatraceProvider) stateLoop() {
 	fail := func(reason string) {
 		setPollInterval(false)
 		if prev := p.getState(); prev != openfeature.ReadyState {
-			slog.Warn("poll failed", "state", prev, "reason", reason)
+			slog.Warn("fetch failed", "state", prev, "reason", reason)
 			return
 		}
 		p.setState(openfeature.StaleState)
-		slog.Warn("poll failed; transitioning to STALE", "reason", reason)
+		slog.Warn("fetch failed; transitioning to STALE", "reason", reason)
 		p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: reason})
 		stopGrace()
 		grace = time.NewTimer(p.gracePeriod)
