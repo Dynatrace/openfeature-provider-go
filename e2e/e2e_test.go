@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,7 +103,7 @@ func TestE2E(t *testing.T) {
 			TestingT: t,
 			// SSE groups are enabled as the provider gains the behaviour they exercise; single-flight needs
 			// an SSE-triggered re-fetch
-			Tags: "~@sse,@discovery,@connect",
+			Tags: "~@sse,@discovery,@connect,@message",
 		},
 	}
 	if suite.Run() != 0 {
@@ -129,6 +131,12 @@ type scenario struct {
 	retryAfter time.Duration
 	// poll interval while the SSE stream is connected, from the harness timings
 	connectedPollInterval time.Duration
+	// set when the scenario disables SSE, so an advertised stream is not expected to connect
+	sseDisabled bool
+
+	// flag changes of every configuration-changed event the client received
+	changesMu     sync.Mutex
+	configChanges [][]string
 }
 
 // timings are the harness's adjusted timings: every scenario runs with these, and all other timings stay at
@@ -143,6 +151,15 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Before(func(ctx context.Context, _ *godog.Scenario) (context.Context, error) {
 		s.domain = fmt.Sprintf("e2e-test-%d", scenarioSeq.Add(1))
 		s.client = openfeature.NewClient(s.domain)
+		s.changesMu.Lock()
+		s.configChanges = nil
+		s.changesMu.Unlock()
+		onChange := func(details openfeature.EventDetails) {
+			s.changesMu.Lock()
+			defer s.changesMu.Unlock()
+			s.configChanges = append(s.configChanges, details.FlagChanges)
+		}
+		s.client.AddHandler(openfeature.ProviderConfigChange, &onChange)
 		if mock != nil {
 			// the previous scenario's provider is shut down, but the mock notices its closed stream a moment later
 			if err := waitFor(sseDrainTimeout, func() bool { return sseClients() == 0 }); err != nil {
@@ -178,6 +195,7 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^polling triggers a configuration refetch$`, s.pollingTriggersAConfigurationRefetch)
 	sc.Step(`^(\d+) poll intervals? elapses?$`, s.pollIntervalsElapse)
 	sc.Step(`^the next poll tick arrives$`, s.theNextPollTickArrives)
+	sc.Step(`^the server emits an SSE message '([^']*)'$`, s.theServerEmitsAnSSEMessage)
 	sc.Step(`^the Retry-After window expires$`, s.theRetryAfterWindowExpires)
 	sc.Step(`^an SSE re-fetch is triggered shortly before the next poll tick$`, s.anSSERefetchIsTriggeredShortlyBeforeTheNextPollTick)
 
@@ -194,6 +212,7 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^the active poll interval is the SSE_CONNECTED_POLL_INTERVAL$`, s.theActivePollIntervalIsTheSSEConnectedPollInterval)
 	sc.Step(`^consecutive poll ticks are one poll interval apart$`, s.consecutivePollTicksAreOnePollIntervalApart)
 	sc.Step(`^the first poll tick is one poll interval after initialization completed$`, s.theFirstPollTickIsOnePollIntervalAfterInitializationCompleted)
+	sc.Step(`^a PROVIDER_CONFIGURATION_CHANGED event is emitted with changed flag "([^"]*)"$`, s.aConfigurationChangedEventIsEmittedWithChangedFlag)
 	sc.Step(`^flag "([^"]*)" evaluates to (\w+)$`, s.flagEvaluatesTo)
 	sc.Step(`^flag "([^"]*)" eventually evaluates to (\w+)$`, s.flagEventuallyEvaluatesTo)
 	sc.Step(`^flag "([^"]*)" continues to evaluate to (\w+)$`, s.flagContinuesToEvaluateTo)
@@ -271,6 +290,7 @@ func (s *scenario) theCDNServesTheFlagConfigurationAdvertisingAnSSEStreamAtURL(n
 
 func (s *scenario) sseIsDisabledByConfiguration() error {
 	s.options = append(s.options, dynatrace.WithSSEDisabled())
+	s.sseDisabled = true
 	return nil
 }
 
@@ -294,9 +314,28 @@ func (s *scenario) anInitializedReadyProviderServingTheFlagConfiguration(name, h
 	if got := s.client.State(); got != openfeature.ReadyState {
 		return fmt.Errorf("expected READY after arrangement, got %s", got)
 	}
+	if err := s.awaitSSECatchUp(body); err != nil {
+		return err
+	}
 	// end of arrangement: counts and tick boundaries run from here
 	s.pollingStartedAtMs = nowMs()
 	return s.resetCountBaseline()
+}
+
+// awaitSSECatchUp waits, when body advertises a stream, for the stream to connect and its catch-up fetch to
+// land, so a CDN response set up after the arrangement cannot race that fetch
+func (s *scenario) awaitSSECatchUp(body string) error {
+	if _, advertised := internal.ParseSSEURL(body, mock.origin); !advertised || s.sseDisabled {
+		return nil
+	}
+	if err := waitFor(sseConnectTimeout, func() bool { return sseClients() >= 1 }); err != nil {
+		return fmt.Errorf("provider did not connect to the advertised stream: saw %d SSE client(s)", sseClients())
+	}
+	const initAndCatchUpFetches = 2
+	if err := waitFor(countTimeout, func() bool { return totalRequests() >= initAndCatchUpFetches }); err != nil {
+		return fmt.Errorf("expected the catch-up fetch after connecting, saw %d CDN request(s)", totalRequests())
+	}
+	return nil
 }
 
 func (s *scenario) theCDNRespondsSlowerThanTheRequestTimeout() error {
@@ -384,6 +423,14 @@ func (s *scenario) theRetryAfterWindowExpires() error {
 	}
 	time.Sleep(s.retryAfter + tickMargin)
 	return nil
+}
+
+// a message only reaches a provider that is subscribed, so this waits for the stream first
+func (s *scenario) theServerEmitsAnSSEMessage(payload string) error {
+	if err := waitFor(sseConnectTimeout, func() bool { return sseClients() >= 1 }); err != nil {
+		return errors.New("no SSE client is connected to receive the message")
+	}
+	return mock.emitSSE(payload)
 }
 
 // The scenario's config advertises no stream, and connecting one would switch the provider to the SSE-connected
@@ -578,6 +625,23 @@ func (s *scenario) theFirstPollTickIsOnePollIntervalAfterInitializationCompleted
 		return errors.New("no poll tick observed after initialization completed")
 	}
 	return assertCadence(first-anchor, "gap between initialization completing and the first poll tick")
+}
+
+func (s *scenario) aConfigurationChangedEventIsEmittedWithChangedFlag(flag string) error {
+	changed := func() bool {
+		s.changesMu.Lock()
+		defer s.changesMu.Unlock()
+		for _, flags := range s.configChanges {
+			if slices.Contains(flags, flag) {
+				return true
+			}
+		}
+		return false
+	}
+	if err := waitFor(stateTimeout, changed); err != nil {
+		return fmt.Errorf("no PROVIDER_CONFIGURATION_CHANGED event named flag %s", flag)
+	}
+	return nil
 }
 
 func (s *scenario) flagEvaluatesTo(flag, expected string) error {

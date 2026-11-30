@@ -80,11 +80,14 @@ func newStreamServer(t *testing.T, failFirst int32) *streamServer {
 }
 
 // runSSE starts RunSSE and stops it on cleanup; connected receives one value per onConnected call.
-func runSSE(t *testing.T, rawURL string, opts SSEOptions) (connected <-chan struct{}, stop func()) {
+// onMessage may be nil.
+func runSSE(
+	t *testing.T, rawURL string, opts SSEOptions, onMessage func(SSEMessage),
+) (connected <-chan struct{}, stop func()) {
 	t.Helper()
 	ch := make(chan struct{}, 8)
 	ctx, cancel := context.WithCancel(context.Background())
-	done := RunSSE(ctx, rawURL, opts, func() { ch <- struct{}{} })
+	done := RunSSE(ctx, rawURL, opts, func() { ch <- struct{}{} }, onMessage)
 	var once sync.Once
 	stop = func() {
 		once.Do(func() {
@@ -102,7 +105,7 @@ func runSSE(t *testing.T, rawURL string, opts SSEOptions) (connected <-chan stru
 
 func TestRunSSE_ConnectsAndCallsOnConnectedOnce(t *testing.T) {
 	srv := newStreamServer(t, 0)
-	connected, _ := runSSE(t, srv.URL, SSEOptions{})
+	connected, _ := runSSE(t, srv.URL, SSEOptions{}, nil)
 
 	select {
 	case <-connected:
@@ -115,7 +118,7 @@ func TestRunSSE_ConnectsAndCallsOnConnectedOnce(t *testing.T) {
 
 func TestRunSSE_RetriesAnUnavailableStreamUntilItConnects(t *testing.T) {
 	srv := newStreamServer(t, 3)
-	connected, _ := runSSE(t, srv.URL, fastRetry)
+	connected, _ := runSSE(t, srv.URL, fastRetry, nil)
 
 	select {
 	case <-connected:
@@ -128,7 +131,7 @@ func TestRunSSE_RetriesAnUnavailableStreamUntilItConnects(t *testing.T) {
 func TestRunSSE_NeverConnectedStillStopsPromptlyOnCancel(t *testing.T) {
 	srv := newStreamServer(t, 1<<30)
 	// a retry delay far longer than the test: cancel must interrupt the wait, not outlive it
-	_, stop := runSSE(t, srv.URL, SSEOptions{InitialRetry: time.Hour, MaxRetry: time.Hour})
+	_, stop := runSSE(t, srv.URL, SSEOptions{InitialRetry: time.Hour, MaxRetry: time.Hour}, nil)
 	require.Eventually(t, func() bool { return srv.requests.Load() >= 1 }, sseTestTimeout, 5*time.Millisecond)
 
 	stop()
@@ -153,7 +156,7 @@ func TestRunSSE_StopsWhileEventsKeepArriving(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	for i := range 100 {
-		connected, stop := runSSE(t, srv.URL, SSEOptions{})
+		connected, stop := runSSE(t, srv.URL, SSEOptions{}, func(SSEMessage) {})
 		select {
 		case <-connected:
 		case <-time.After(sseTestTimeout):
@@ -166,12 +169,51 @@ func TestRunSSE_StopsWhileEventsKeepArriving(t *testing.T) {
 	}
 }
 
+func TestRunSSE_ParsedMessagesReachOnMessage(t *testing.T) {
+	frames := []string{
+		`data: {"type":"refetchConfig","etag":"\"v2\"","lastModified":1}`,
+		`event: msg` + "\n" + `data: {"data":"{\"type\":\"refetchConfig\",\"lastModified\":2}"}`,
+		`data: {"type":"unknownType","lastModified":9}`,
+		`data: not-json`,
+		`: keep-alive`,
+		`data: {"type":"refetchConfig"}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for _, frame := range frames {
+			_, _ = fmt.Fprint(w, frame+"\n\n")
+		}
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	got := make(chan SSEMessage, 8)
+	runSSE(t, srv.URL, SSEOptions{}, func(msg SSEMessage) { got <- msg })
+
+	for _, want := range []SSEMessage{
+		{Type: SSETypeRefetchConfig, LastModified: 1, HasLastModified: true},
+		{Type: SSETypeRefetchConfig, LastModified: 2, HasLastModified: true},
+		{Type: "unknownType", LastModified: 9, HasLastModified: true},
+		{Type: SSETypeRefetchConfig},
+	} {
+		select {
+		case msg := <-got:
+			assert.Equal(t, want, msg)
+		case <-time.After(sseTestTimeout):
+			t.Fatalf("expected message %+v", want)
+		}
+	}
+	assert.Never(t, func() bool { return len(got) > 0 }, 100*time.Millisecond, 5*time.Millisecond,
+		"unparseable data and comments are dropped")
+}
+
 func TestRunSSE_NoCredentialsInLogs(t *testing.T) {
 	logs := captureLogs(t)
 
 	t.Run("http error status then connect", func(t *testing.T) {
 		srv := newStreamServer(t, 2)
-		connected, stop := runSSE(t, srv.URL+"/sse?key="+sseSecret, fastRetry)
+		connected, stop := runSSE(t, srv.URL+"/sse?key="+sseSecret, fastRetry, nil)
 		select {
 		case <-connected:
 		case <-time.After(sseTestTimeout):
@@ -180,7 +222,7 @@ func TestRunSSE_NoCredentialsInLogs(t *testing.T) {
 		stop()
 	})
 	t.Run("connection refused", func(t *testing.T) {
-		_, stop := runSSE(t, "http://user:"+sseSecret+"@127.0.0.1:1/sse?key="+sseSecret, fastRetry)
+		_, stop := runSSE(t, "http://user:"+sseSecret+"@127.0.0.1:1/sse?key="+sseSecret, fastRetry, nil)
 		require.Eventually(t, func() bool { return strings.Contains(logs.String(), "sse: connection failed") },
 			sseTestTimeout, 5*time.Millisecond)
 		stop()
