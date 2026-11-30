@@ -150,31 +150,30 @@ func TestPoll_SkippedTick_EmitsNothing(t *testing.T) {
 	}
 }
 
-// pollerHarness runs a Poller over counting fetch functions and stops it on cleanup.
+// pollerHarness runs a Poller over a counting fetch and stops it on cleanup.
 type pollerHarness struct {
 	poller      *Poller
-	tickFetches atomic.Int32
-	nowFetches  atomic.Int32
+	fetches     atomic.Int32
 	successChan chan FetchResult
 	failureChan chan string
 	done        <-chan struct{}
 	cancel      context.CancelFunc
 }
 
-func startPoller(t *testing.T, interval time.Duration, nowFetch func(context.Context) (FetchResult, error)) *pollerHarness {
+// startPoller runs a Poller whose fetch returns 304 unless fetch is given; isNewer may be nil.
+func startPoller(
+	t *testing.T, interval time.Duration, fetch func(context.Context) (FetchResult, error), isNewer func(int64) bool,
+) *pollerHarness {
 	t.Helper()
 	h := &pollerHarness{successChan: make(chan FetchResult, 64), failureChan: make(chan string, 64)}
-	tick := func(_ context.Context) (FetchResult, error) {
-		h.tickFetches.Add(1)
+	counted := func(ctx context.Context) (FetchResult, error) {
+		h.fetches.Add(1)
+		if fetch != nil {
+			return fetch(ctx)
+		}
 		return FetchResult{Status: 304}, nil
 	}
-	if nowFetch == nil {
-		nowFetch = func(_ context.Context) (FetchResult, error) {
-			h.nowFetches.Add(1)
-			return FetchResult{Status: 304}, nil
-		}
-	}
-	h.poller = NewPoller(tick, nowFetch, h.successChan, h.failureChan, interval)
+	h.poller = NewPoller(counted, isNewer, h.successChan, h.failureChan, interval)
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	h.done = h.poller.Start(ctx)
@@ -187,89 +186,196 @@ func (h *pollerHarness) stop() {
 	<-h.done
 }
 
+// gatedFetch blocks every fetch until release is closed, signaling entered as each one starts, and records
+// the largest number of fetches that ever ran at once.
+type gatedFetch struct {
+	entered chan struct{}
+	release chan struct{}
+	running atomic.Int32
+	maxSeen atomic.Int32
+}
+
+func newGatedFetch() *gatedFetch {
+	return &gatedFetch{entered: make(chan struct{}, 16), release: make(chan struct{})}
+}
+
+func (g *gatedFetch) fetch(_ context.Context) (FetchResult, error) {
+	n := g.running.Add(1)
+	defer g.running.Add(-1)
+	for {
+		seen := g.maxSeen.Load()
+		if n <= seen || g.maxSeen.CompareAndSwap(seen, n) {
+			break
+		}
+	}
+	g.entered <- struct{}{}
+	<-g.release
+	return FetchResult{Status: 304}, nil
+}
+
 func TestPoller_SetInterval_SpeedsUpTicks(t *testing.T) {
-	h := startPoller(t, time.Hour, nil)
+	h := startPoller(t, time.Hour, nil, nil)
 	time.Sleep(30 * time.Millisecond)
-	require.Equal(t, int32(0), h.tickFetches.Load(), "an hour-long interval must not tick yet")
+	require.Equal(t, int32(0), h.fetches.Load(), "an hour-long interval must not tick yet")
 
 	h.poller.SetInterval(10 * time.Millisecond)
 
-	assert.Eventually(t, func() bool { return h.tickFetches.Load() >= 3 }, 2*time.Second, 5*time.Millisecond)
+	assert.Eventually(t, func() bool { return h.fetches.Load() >= 3 }, 2*time.Second, 5*time.Millisecond)
 }
 
 func TestPoller_SetInterval_SlowsDownTicks(t *testing.T) {
-	h := startPoller(t, 10*time.Millisecond, nil)
-	require.Eventually(t, func() bool { return h.tickFetches.Load() >= 2 }, 2*time.Second, 5*time.Millisecond)
+	h := startPoller(t, 10*time.Millisecond, nil, nil)
+	require.Eventually(t, func() bool { return h.fetches.Load() >= 2 }, 2*time.Second, 5*time.Millisecond)
 
 	h.poller.SetInterval(time.Hour)
 	time.Sleep(30 * time.Millisecond) // lets a tick already in flight settle
-	settled := h.tickFetches.Load()
+	settled := h.fetches.Load()
 
 	time.Sleep(100 * time.Millisecond)
-	assert.Equal(t, settled, h.tickFetches.Load(), "no tick may follow once the interval is an hour")
+	assert.Equal(t, settled, h.fetches.Load(), "no tick may follow once the interval is an hour")
 }
 
 func TestPoller_SetInterval_LatestWins(t *testing.T) {
-	h := startPoller(t, time.Hour, nil)
+	h := startPoller(t, time.Hour, nil, nil)
 	// the loop may not have consumed the first value yet; only the last one may take effect
 	h.poller.SetInterval(time.Hour)
 	h.poller.SetInterval(10 * time.Millisecond)
 
-	assert.Eventually(t, func() bool { return h.tickFetches.Load() >= 2 }, 2*time.Second, 5*time.Millisecond)
+	assert.Eventually(t, func() bool { return h.fetches.Load() >= 2 }, 2*time.Second, 5*time.Millisecond)
 }
 
-func TestPoller_Trigger_FetchesOnceThroughFetchNow(t *testing.T) {
-	h := startPoller(t, time.Hour, nil)
+func TestPoller_RequestOutOfBandFetch_FetchesAtOnce(t *testing.T) {
+	h := startPoller(t, time.Hour, nil, nil)
 
-	h.poller.Trigger()
+	h.poller.RequestOutOfBandFetch(0, false)
 
-	require.Eventually(t, func() bool { return h.nowFetches.Load() == 1 }, 2*time.Second, 5*time.Millisecond)
-	assert.Equal(t, int32(0), h.tickFetches.Load(), "a trigger must not go through the tick fetch")
 	select {
 	case res := <-h.successChan:
-		assert.True(t, res.IsNotModified(), "the triggered result is reported like a poll result")
+		assert.True(t, res.IsNotModified(), "the re-fetch result is reported like a poll result")
 	case <-time.After(2 * time.Second):
-		t.Fatal("triggered fetch reported no result")
+		t.Fatal("re-fetch reported no result")
+	}
+	assert.Equal(t, int32(1), h.fetches.Load())
+}
+
+// providers.md 2.1.1: a tick that finds a fetch running issues no request and emits nothing.
+func TestPoller_TickDuringRunningFetchIsSkipped(t *testing.T) {
+	g := newGatedFetch()
+	h := startPoller(t, 5*time.Millisecond, g.fetch, nil)
+	<-g.entered
+
+	time.Sleep(50 * time.Millisecond) // about ten ticks fire while the fetch is held
+	assert.Equal(t, int32(1), h.fetches.Load(), "ticks during a running fetch must be skipped")
+	close(g.release)
+
+	require.Eventually(t, func() bool { return h.fetches.Load() >= 3 }, 2*time.Second, 5*time.Millisecond,
+		"ticks resume once the fetch completes")
+	assert.Equal(t, int32(1), g.maxSeen.Load(), "fetches must never overlap")
+}
+
+func TestPoller_RequestOutOfBandFetch_CoalescesBehindARunningFetch(t *testing.T) {
+	g := newGatedFetch()
+	h := startPoller(t, time.Hour, g.fetch, nil)
+
+	h.poller.RequestOutOfBandFetch(0, false)
+	<-g.entered
+	h.poller.RequestOutOfBandFetch(100, true)
+	h.poller.RequestOutOfBandFetch(0, false)
+	h.poller.RequestOutOfBandFetch(50, true)
+	close(g.release)
+
+	require.Eventually(t, func() bool { return h.fetches.Load() == 2 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int32(2), h.fetches.Load(), "the running fetch plus one coalesced follow-up, no more")
+	assert.Equal(t, int32(1), g.maxSeen.Load(), "the follow-up must wait for the running fetch")
+}
+
+func TestPoller_DeferredRefetch(t *testing.T) {
+	const committed = 100
+	tests := []struct {
+		name        string
+		announced   []int64 // requests made while the first fetch runs; -1 means unknown
+		wantFetches int32
+	}{
+		{"dropped when the committed config is as new", []int64{committed}, 1},
+		{"dropped when the committed config is newer", []int64{committed - 1}, 1},
+		{"issued when the announced config is newer", []int64{committed + 1}, 2},
+		{"issued when the announced time is unknown", []int64{-1}, 2},
+		{"the highest announced time is kept", []int64{committed + 1, committed - 1}, 2},
+		{"unknown outranks a known time", []int64{committed, -1}, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newGatedFetch()
+			h := startPoller(t, time.Hour, g.fetch, func(at int64) bool { return at > committed })
+
+			h.poller.RequestOutOfBandFetch(0, false)
+			<-g.entered
+			for _, at := range tt.announced {
+				h.poller.RequestOutOfBandFetch(at, at >= 0)
+			}
+			close(g.release)
+
+			time.Sleep(50 * time.Millisecond)
+			assert.Equal(t, tt.wantFetches, h.fetches.Load())
+		})
 	}
 }
 
-func TestPoller_Trigger_CollapsesWhilePending(t *testing.T) {
-	entered := make(chan struct{}, 8)
-	release := make(chan struct{})
+// A fetch that made no request (Retry-After window) keeps a re-fetch pending without retrying it in a loop;
+// the next fetch that reaches the CDN issues it.
+func TestPoller_SkippedFetchKeepsTheRefetchPending(t *testing.T) {
 	var calls atomic.Int32
 	h := startPoller(t, time.Hour, func(_ context.Context) (FetchResult, error) {
-		calls.Add(1)
-		entered <- struct{}{}
-		<-release
+		if calls.Add(1) == 1 {
+			return FetchResult{Status: StatusSkipped}, nil
+		}
 		return FetchResult{Status: 304}, nil
-	})
+	}, nil)
 
-	h.poller.Trigger()
-	<-entered // first trigger is now running and holds the loop
-	h.poller.Trigger()
-	h.poller.Trigger()
-	h.poller.Trigger() // all three collapse into one pending trigger
-	close(release)
-
-	require.Eventually(t, func() bool { return calls.Load() == 2 }, 2*time.Second, 5*time.Millisecond)
+	h.poller.RequestOutOfBandFetch(0, false)
 	time.Sleep(50 * time.Millisecond)
-	assert.Equal(t, int32(2), calls.Load(), "one running + one collapsed pending trigger, no more")
+	require.Equal(t, int32(1), h.fetches.Load(), "a skipped re-fetch must not be retried at once")
+	assert.Empty(t, h.successChan, "a skipped fetch emits nothing")
+
+	h.poller.SetInterval(20 * time.Millisecond) // the next tick reaches the CDN
+	require.Eventually(t, func() bool { return h.fetches.Load() >= 3 }, 2*time.Second, 5*time.Millisecond,
+		"the pending re-fetch follows the next fetch that reached the CDN")
+}
+
+func TestPoller_StopWaitsForTheRunningFetch(t *testing.T) {
+	entered := make(chan struct{})
+	var returned atomic.Bool
+	h := startPoller(t, time.Hour, func(ctx context.Context) (FetchResult, error) {
+		close(entered)
+		<-ctx.Done()
+		time.Sleep(20 * time.Millisecond)
+		returned.Store(true)
+		return FetchResult{}, ctx.Err()
+	}, nil)
+	h.poller.RequestOutOfBandFetch(0, false)
+	<-entered
+
+	h.stop()
+
+	assert.True(t, returned.Load(), "the poller must not exit while its fetch is still running")
 }
 
 func TestPoller_SteeringAfterStopDoesNotPanicOrBlock(t *testing.T) {
-	h := startPoller(t, time.Hour, nil)
+	h := startPoller(t, time.Hour, nil, nil)
 	h.stop()
 
 	assert.NotPanics(t, func() {
 		for range 5 {
 			h.poller.SetInterval(time.Second)
-			h.poller.Trigger()
+			h.poller.RequestOutOfBandFetch(0, false)
 		}
 	})
+	assert.Equal(t, int32(0), h.fetches.Load())
 }
 
 func TestPoller_ClosesBothChannelsOnStop(t *testing.T) {
-	h := startPoller(t, time.Hour, nil)
+	h := startPoller(t, time.Hour, nil, nil)
 	h.stop()
 
 	_, okSuccess := <-h.successChan
