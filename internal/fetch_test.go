@@ -319,3 +319,13 @@ func TestCDNFetcher_TryFetch_SkipsWhenFetchInFlight(t *testing.T) {
 	assert.True(t, result.IsSuccess())
 	assert.Equal(t, int32(2), requests.Load())
 }
+
+func TestCDNFetcher_IsNewerThanCommitted(t *testing.T) {
+	f := NewCDNFetcher("http://unused", nil)
+	assert.True(t, f.IsNewerThanCommitted(0), "nothing committed yet: every announcement is newer")
+
+	f.Commit(`"v1"`, "Tue, 02 Jan 2024 00:00:00 GMT") // 1704153600
+	assert.False(t, f.IsNewerThanCommitted(1704153599))
+	assert.False(t, f.IsNewerThanCommitted(1704153600), "an equal time is not newer")
+	assert.True(t, f.IsNewerThanCommitted(1704153601))
+}

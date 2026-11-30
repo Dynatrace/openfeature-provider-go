@@ -57,10 +57,13 @@ func (o SSEOptions) withDefaults() SSEOptions {
 // for the returned channel to close.
 //
 // A connection that cannot be opened is retried with growing delays, because the stream is usually only
-// down temporarily. onConnected is called once, on the first successful connection.
+// down temporarily. onConnected is called once, on the first successful connection. onMessage is called for
+// every parsed message, whatever its type; it must not block.
 //
 // rawURL holds the stream credentials in its query, so it is only ever logged in masked form (see MaskURL).
-func RunSSE(ctx context.Context, rawURL string, opts SSEOptions, onConnected func()) <-chan struct{} {
+func RunSSE(
+	ctx context.Context, rawURL string, opts SSEOptions, onConnected func(), onMessage func(SSEMessage),
+) <-chan struct{} {
 	opts = opts.withDefaults()
 	done := make(chan struct{})
 	go func() {
@@ -73,7 +76,7 @@ func RunSSE(ctx context.Context, rawURL string, opts SSEOptions, onConnected fun
 		if onConnected != nil {
 			onConnected()
 		}
-		consumeUntilDone(ctx, stream)
+		consumeUntilDone(ctx, stream, onMessage)
 		slog.Info("sse: closed", "url", MaskURL(rawURL))
 	}()
 	return done
@@ -134,33 +137,60 @@ func subscribe(ctx context.Context, rawURL string, opts SSEOptions) (*eventsourc
 	)
 }
 
-// consumeUntilDone discards events until ctx is cancelled, then waits for the stream to close, so the
+// consumeUntilDone handles messages until ctx is cancelled, then waits for the stream to close, so the
 // connection is gone when RunSSE returns. The wait is bounded so Shutdown cannot hang.
-// Discarding is a placeholder until change notifications are handled (they will trigger a CDN fetch).
-func consumeUntilDone(ctx context.Context, stream *eventsource.Stream) {
-	if drainEvents(stream.Events, ctx.Done(), nil) {
+func consumeUntilDone(ctx context.Context, stream *eventsource.Stream, onMessage func(SSEMessage)) {
+	if handleUntilDone(ctx, stream.Events, onMessage) {
 		return // the stream ended by itself
 	}
 	// the library already closes the stream when ctx is cancelled; Close is idempotent and makes that explicit
 	stream.Close()
 	limit := time.NewTimer(sseDrainLimit)
 	defer limit.Stop()
-	if !drainEvents(stream.Events, nil, limit.C) {
+	if !drainEvents(stream.Events, limit.C) {
 		slog.Warn("sse: stream did not finish closing; abandoning it")
 	}
 }
 
-// drainEvents discards events until the channel closes (true), or stop or timeout fires (false).
-// A nil channel never fires. Discarding is a placeholder until change notifications are handled.
-func drainEvents(events <-chan eventsource.Event, stop <-chan struct{}, timeout <-chan time.Time) bool {
+// handleUntilDone handles messages until the channel closes (true) or ctx is cancelled (false).
+func handleUntilDone(ctx context.Context, events <-chan eventsource.Event, onMessage func(SSEMessage)) bool {
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return true
+			}
+			// select picks at random when both are ready; a stopped stream must not trigger a fetch
+			if ctx.Err() != nil {
+				return false
+			}
+			handleMessage(ev, onMessage)
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func handleMessage(ev eventsource.Event, onMessage func(SSEMessage)) {
+	msg, ok := ParseSSEMessage(ev.Data())
+	if !ok {
+		slog.Debug("sse: unparseable message; ignoring", "event", ev.Event())
+		return
+	}
+	slog.Debug("sse: message received", "event", ev.Event(), "type", msg.Type)
+	if onMessage != nil {
+		onMessage(msg)
+	}
+}
+
+// drainEvents discards events after shutdown until the channel closes (true) or timeout fires (false).
+func drainEvents(events <-chan eventsource.Event, timeout <-chan time.Time) bool {
 	for {
 		select {
 		case _, ok := <-events:
 			if !ok {
 				return true
 			}
-		case <-stop:
-			return false
 		case <-timeout:
 			return false
 		}

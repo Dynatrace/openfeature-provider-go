@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -13,8 +14,8 @@ const (
 	// DefaultPollInterval is the provider's poll cadence unless overridden. It applies while no SSE stream is
 	// connected, so a missed change notification is caught quickly.
 	DefaultPollInterval = 10 * time.Second
-	// DefaultSSEConnectedPollInterval is the poll cadence while the SSE stream is connected: notifications
-	// carry the changes, so polling is only a safety net (providers.md 2.1).
+	// DefaultSSEConnectedPollInterval is the poll cadence while the SSE stream is connected & fetches are
+	// successful: notifications indicate a change, so polling is only a safety net (providers.md 2.1).
 	DefaultSSEConnectedPollInterval = 10 * time.Minute
 	minPollInterval                 = time.Millisecond
 )
@@ -31,12 +32,8 @@ const (
 // ticks at regular wall-clock intervals regardless of how long fetchFlags takes,
 // so the effective cadence is fixed-rate (providers.md 2.1).
 //
-// fetchFlags is expected to be single-flight and non-blocking under contention
-// (CDNFetcher.TryFetch). A tick that finds a fetch already running is skipped and has no
-// observable effect: it emits on neither channel, so it cannot reset the caller's staleness
-// grace timer (providers.md 2.1.1). In production the 2.1 bound rules out poll-versus-poll
-// contention anyway; the skip is what makes a violation of it harmless rather than silently
-// wrong.
+// A tick that finds a fetch still running is skipped and has no observable effect: it emits on
+// neither channel, so it cannot reset the caller's staleness grace timer (providers.md 2.1.1).
 func Poll(
 	ctx context.Context,
 	fetchFlags func(context.Context) (FetchResult, error),
@@ -44,44 +41,57 @@ func Poll(
 	failureChan chan<- string,
 	interval time.Duration,
 ) <-chan struct{} {
-	return NewPoller(fetchFlags, fetchFlags, successChan, failureChan, interval).Start(ctx)
+	return NewPoller(fetchFlags, nil, successChan, failureChan, interval).Start(ctx)
 }
 
+// lastModifiedUnknown ranks above every announced time, so a re-fetch without one is never dropped
+const lastModifiedUnknown = math.MaxInt64
+
 // Poller drives periodic flag-config polling like Poll, and can also be steered while it runs: SetInterval
-// changes the cadence and Trigger asks for a fetch right now. The poll goroutine stays the only sender on,
-// and the only closer of, successChan and failureChan, so a caller that steers it from another goroutine can
-// never send on a closed channel.
+// changes the cadence and RequestOutOfBandFetch asks for a fetch outside it. Only one fetch runs at a time. The
+// poll goroutine stays the only sender on, and the only closer of, successChan and failureChan.
 type Poller struct {
-	tryFetch    func(context.Context) (FetchResult, error)
-	fetchNow    func(context.Context) (FetchResult, error)
-	successChan chan<- FetchResult
-	failureChan chan<- string
-	interval    time.Duration
+	fetchFlags           func(context.Context) (FetchResult, error)
+	isNewerThanCommitted func(epochSec int64) bool
+	successChan          chan<- FetchResult
+	failureChan          chan<- string
+	interval             time.Duration
 
 	// intervalMu makes replacing a pending interval atomic, so the latest SetInterval always wins
 	intervalMu   sync.Mutex
 	intervalChan chan time.Duration
-	triggerChan  chan struct{}
+
+	// pendingSseRefetchMu guards the one pending re-fetch, which keeps the highest announced time
+	pendingSseRefetchMu  sync.Mutex
+	hasPendingSseRefetch bool
+	pendingSseRefetchAt  int64
+	outOfBandFetchChan   chan struct{}
 }
 
-// NewPoller builds a Poller. tryFetch serves the periodic ticks and must not wait for a fetch already in
-// flight (CDNFetcher.TryFetch); fetchNow serves Trigger and may wait for the single-flight slot
-// (CDNFetcher.Fetch), since an on-demand fetch must not be skipped.
+// NewPoller builds a Poller. fetchFlags must not wait for a fetch running elsewhere (CDNFetcher.TryFetch).
+// isNewerThanCommitted lets a re-fetch deferred behind a running fetch be dropped once the committed config
+// is at least as new as announced; nil never drops one.
 func NewPoller(
-	tryFetch, fetchNow func(context.Context) (FetchResult, error),
+	fetchFlags func(context.Context) (FetchResult, error),
+	isNewerThanCommitted func(epochSec int64) bool,
 	successChan chan<- FetchResult,
 	failureChan chan<- string,
 	interval time.Duration,
 ) *Poller {
 	return &Poller{
-		tryFetch:     tryFetch,
-		fetchNow:     fetchNow,
-		successChan:  successChan,
-		failureChan:  failureChan,
-		interval:     clampInterval(interval),
-		intervalChan: make(chan time.Duration, 1),
-		triggerChan:  make(chan struct{}, 1),
+		fetchFlags:           fetchFlags,
+		isNewerThanCommitted: isNewerThanCommitted,
+		successChan:          successChan,
+		failureChan:          failureChan,
+		interval:             clampInterval(interval),
+		intervalChan:         make(chan time.Duration, 1),
+		outOfBandFetchChan:   make(chan struct{}, 1),
 	}
+}
+
+type fetchOutcome struct {
+	result FetchResult
+	err    error
 }
 
 // Start launches the poll goroutine and returns a channel that closes when it exits. It runs until ctx is
@@ -94,21 +104,73 @@ func (p *Poller) Start(ctx context.Context) <-chan struct{} {
 		defer close(p.failureChan)
 		ticker := time.NewTicker(p.interval)
 		defer ticker.Stop()
+
+		fetchDone := make(chan fetchOutcome, 1)
+		fetchInFlight := false
+		// announced time of the running re-fetch, put back if that fetch made no request
+		var inFlightSseRefetchAt *int64
+		submit := func(announced *int64) {
+			fetchInFlight, inFlightSseRefetchAt = true, announced
+			go func() {
+				result, err := p.fetchFlags(ctx)
+				fetchDone <- fetchOutcome{result, err}
+			}()
+		}
 		for {
 			select {
 			case <-ticker.C:
-				pollOnce(ctx, p.tryFetch, p.successChan, p.failureChan)
+				if fetchInFlight {
+					slog.Debug("fetch already in flight; skipping poll tick")
+					continue
+				}
+				submit(nil)
 			case d := <-p.intervalChan:
 				// Reset re-anchors the cadence: the next tick is one new interval from now
 				ticker.Reset(d)
-			case <-p.triggerChan:
-				pollOnce(ctx, p.fetchNow, p.successChan, p.failureChan)
+			case <-p.outOfBandFetchChan:
+				if fetchInFlight {
+					continue // it follows the running fetch
+				}
+				if at, ok := p.takePendingSseRefetch(); ok {
+					submit(&at)
+				}
+			case outcome := <-fetchDone:
+				fetchInFlight = false
+				requested := handleResult(ctx, outcome.result, outcome.err, p.successChan, p.failureChan)
+				if !requested {
+					// re-issuing now would spin inside a Retry-After window; the next real fetch issues it
+					if inFlightSseRefetchAt != nil {
+						p.mergePendingSseRefetch(*inFlightSseRefetchAt)
+					}
+					inFlightSseRefetchAt = nil
+					continue
+				}
+				inFlightSseRefetchAt = nil
+				p.issuePendingSseRefetch(submit)
 			case <-ctx.Done():
+				if fetchInFlight {
+					<-fetchDone
+				}
 				return
 			}
 		}
 	}()
 	return doneChan
+}
+
+// issuePendingSseRefetch submits the re-fetch that waited behind the fetch that just completed, unless that
+// fetch already committed a config at least as new as announced.
+func (p *Poller) issuePendingSseRefetch(submit func(*int64)) {
+	at, ok := p.takePendingSseRefetch()
+	if !ok {
+		return
+	}
+	if at != lastModifiedUnknown && p.isNewerThanCommitted != nil && !p.isNewerThanCommitted(at) {
+		slog.Debug("dropping deferred re-fetch; the committed config is at least as new")
+		return
+	}
+	slog.Debug("issuing deferred re-fetch")
+	submit(&at)
 }
 
 // SetInterval changes the poll cadence. It returns at once and the latest value wins; the next tick is one
@@ -124,14 +186,35 @@ func (p *Poller) SetInterval(d time.Duration) {
 	p.intervalChan <- d
 }
 
-// Trigger asks for a fetch right now, outside the cadence. It returns at once; triggers made while one is
-// already waiting collapse into that one. Safe to call from any goroutine, including after the poller has
-// stopped.
-func (p *Poller) Trigger() {
+// RequestOutOfBandFetch asks for a fetch outside the cadence, announcing the config time in epoch seconds if known.
+// It returns at once. A fetch starts right away unless one is running; then requests coalesce into one that
+// follows it. Safe to call from any goroutine, including after the poller has stopped.
+func (p *Poller) RequestOutOfBandFetch(announcedLastModified int64, known bool) {
+	if !known {
+		announcedLastModified = lastModifiedUnknown
+	}
+	p.mergePendingSseRefetch(announcedLastModified)
 	select {
-	case p.triggerChan <- struct{}{}:
+	case p.outOfBandFetchChan <- struct{}{}:
 	default:
 	}
+}
+
+func (p *Poller) mergePendingSseRefetch(at int64) {
+	p.pendingSseRefetchMu.Lock()
+	defer p.pendingSseRefetchMu.Unlock()
+	if !p.hasPendingSseRefetch || at > p.pendingSseRefetchAt {
+		p.pendingSseRefetchAt = at
+	}
+	p.hasPendingSseRefetch = true
+}
+
+func (p *Poller) takePendingSseRefetch() (int64, bool) {
+	p.pendingSseRefetchMu.Lock()
+	defer p.pendingSseRefetchMu.Unlock()
+	at, ok := p.pendingSseRefetchAt, p.hasPendingSseRefetch
+	p.hasPendingSseRefetch = false
+	return at, ok
 }
 
 func clampInterval(d time.Duration) time.Duration {
@@ -141,64 +224,65 @@ func clampInterval(d time.Duration) time.Duration {
 	return d
 }
 
-func pollOnce(
+// handleResult emits a fetch outcome and returns whether the fetch reached the CDN.
+func handleResult(
 	ctx context.Context,
-	fetchFlags func(context.Context) (FetchResult, error),
+	result FetchResult,
+	err error,
 	successChan chan<- FetchResult,
 	failureChan chan<- string,
-) {
-	result, err := fetchFlags(ctx)
-
+) bool {
 	if ctx.Err() != nil {
-		slog.Debug("poll: cancelled; discarding result")
-		return
+		slog.Debug("fetch: context cancelled; discarding result")
+		return false
 	}
 
 	if errors.Is(err, ErrFetchInFlight) {
-		slog.Debug("poll: fetch already in flight; skipping tick")
-		return
+		slog.Debug("fetch already in flight; skipping")
+		return false
 	}
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			slog.Debug("poll: cancelled; discarding result")
-			return
+			slog.Debug("fetch: context cancelled; discarding result")
+			return false
 		}
-		slog.Warn("poll: fetch failed", "error", err)
+		slog.Warn("fetch failed", "error", err)
 		emit(ctx, failureChan, err.Error())
-		return
+		return true
 	}
 
 	// No request was made, so the tick is neither a success nor a failure (providers.md 2.1.1).
 	if result.IsSkipped() {
-		slog.Debug("poll: inside Retry-After window; skipping tick")
-		return
+		slog.Debug("fetch: inside Retry-After window; skipping")
+		return false
 	}
 
 	if result.IsNotModified() {
-		slog.Debug("poll: flags not modified")
+		slog.Debug("fetch: flags not modified")
 		emit(ctx, successChan, result)
-		return
+		return true
 	}
 
 	if result.IsRateLimited() {
-		slog.Debug("poll: cdn returned 429; serving cached values")
-		return
+		slog.Debug("fetch: cdn returned 429; serving cached values")
+		return true
 	}
 
 	if !result.IsSuccess() {
-		slog.Warn("poll: non-success response", "status", result.Status)
+		slog.Warn("fetch: non-success response", "status", result.Status)
 		emit(ctx, failureChan, "HTTP "+strconv.Itoa(result.Status))
-		return
+		return true
 	}
 
 	if result.Body == "" {
-		slog.Warn("poll: empty response body")
+		slog.Warn("fetch: empty response body")
 		emit(ctx, failureChan, "empty response body")
-		return
+		return true
 	}
 
 	emit(ctx, successChan, result)
+	return true
 }
 
 // pollMsg is the type set emit delivers: a FetchResult on successChan or a reason string on failureChan.
