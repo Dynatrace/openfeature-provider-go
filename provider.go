@@ -278,12 +278,24 @@ func (p *DynatraceProvider) ensureSSEStarted(body string) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := internal.RunSSE(ctx, sseURL, internal.SSEOptions{Client: p.sseHTTPClient()}, p.onSSEConnected)
+	done := internal.RunSSE(ctx, sseURL, internal.SSEOptions{Client: p.sseHTTPClient()}, p.onSSEConnected,
+		p.onSSEMessage)
 	p.sseStop = func() {
 		cancel()
 		<-done
 	}
 	slog.Info("opening sse stream", "url", internal.MaskURL(sseURL))
+}
+
+// onSSEMessage fetches on a refetchConfig message; the message itself carries no flags.
+func (p *DynatraceProvider) onSSEMessage(msg internal.SSEMessage) {
+	if msg.Type != internal.SSETypeRefetchConfig {
+		slog.Debug("ignoring sse message", "type", msg.Type)
+		return
+	}
+	slog.Debug("sse refetchConfig received; triggering cdn re-fetch", "last_modified", msg.LastModified,
+		"known", msg.HasLastModified)
+	p.poller.RequestOutOfBandFetch(msg.LastModified, msg.HasLastModified)
 }
 
 // onSSEConnected runs when the stream is established: a change may have been announced before it was, so it

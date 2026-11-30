@@ -80,7 +80,8 @@ A runnable example lives in [`examples`](examples).
 ### Change notifications
 
 The flag configuration can advertise an SSE stream. When it does, the provider opens it in the background and
-fetches the configuration once it is connected. Once that fetch succeeds, it polls every 10 minutes as a safety
+fetches the configuration once it is connected. A notification on the stream carries no flags; it makes the
+provider fetch the configuration from the CDN, one fetch at a time. Once a fetch succeeds, it polls every 10 minutes as a safety
 net. It polls every 10 seconds instead while no stream is connected (none is advertised, SSE is disabled, or it
 cannot be reached), and whenever a fetch fails or the configuration cannot be applied, even with the stream
 connected. A stream that cannot be opened never fails the provider; it keeps being retried.
