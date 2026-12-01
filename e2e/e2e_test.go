@@ -71,6 +71,8 @@ const (
 	requestCountUnavailable = -1
 	// the one stream path the mock serves
 	sseStreamPath = "/sse"
+	// a step argument in double or single quotes; single quotes let the value itself carry double quotes, e.g. '"v1"'
+	quoted = `("[^"]*"|'[^']*')`
 	// placeholder in a scenario's stream url for the mock server's host and port
 	mockserverPlaceholder = "<mockserver>"
 	// covers the provider opening the stream after initialization has returned
@@ -176,12 +178,11 @@ func initializeScenario(sc *godog.ScenarioContext) {
 
 	// GIVEN
 	sc.Step(`^a mock server is running$`, s.aMockServerIsRunning)
-	sc.Step(`^a mock server with SSE enabled is running$`, s.aMockServerWithSSEEnabledIsRunning)
 	sc.Step(`^the SDK key "([^"]*)"$`, s.theSDKKey)
 	sc.Step(`^the CDN serves the "([^"]*)" flag configuration$`, s.theCDNServesTheFlagConfiguration)
 	sc.Step(`^the CDN serves the "([^"]*)" flag configuration advertising an SSE stream at url "([^"]*)"$`, s.theCDNServesTheFlagConfigurationAdvertisingAnSSEStreamAtURL)
 	sc.Step(`^SSE is disabled by configuration$`, s.sseIsDisabledByConfiguration)
-	sc.Step(`^an initialized, READY provider serving the "([^"]*)" flag configuration(?: with "([^"]*)" header "([^"]*)")?$`, s.anInitializedReadyProviderServingTheFlagConfiguration)
+	sc.Step(`^an initialized, READY provider serving the "([^"]*)" flag configuration(?: with "([^"]*)" header `+quoted+`)?$`, s.anInitializedReadyProviderServingTheFlagConfiguration)
 	sc.Step(`^the CDN responds slower than the request timeout$`, s.theCDNRespondsSlowerThanTheRequestTimeout)
 	sc.Step(`^the CDN responds slowly but within the request timeout$`, s.theCDNRespondsSlowlyButWithinTheRequestTimeout)
 
@@ -189,7 +190,7 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^the provider is initialized$`, s.theProviderIsInitialized)
 	sc.Step(`^the CDN responds with status (\d+)$`, s.theCDNRespondsWithStatus)
 	sc.Step(`^the CDN responds with status (\d+) and body ("[^"]*"|null)$`, s.theCDNRespondsWithStatusAndBody)
-	sc.Step(`^the CDN responds with status (\d+) and the "([^"]*)" flag configuration with "([^"]*)" header "([^"]*)"$`, s.theCDNRespondsWithStatusAndTheFlagConfigurationWithHeader)
+	sc.Step(`^the CDN responds with status (\d+) and the "([^"]*)" flag configuration with "([^"]*)" header `+quoted+`$`, s.theCDNRespondsWithStatusAndTheFlagConfigurationWithHeader)
 	sc.Step(`^the CDN responds (\d+) then (\d+) with the "([^"]*)" configuration$`, s.theCDNRespondsThenWithTheConfiguration)
 	sc.Step(`^the CDN responds with status (\d+) and Retry-After (\d+) seconds$`, s.theCDNRespondsWithStatusAndRetryAfterSeconds)
 	sc.Step(`^polling triggers a configuration refetch$`, s.pollingTriggersAConfigurationRefetch)
@@ -204,7 +205,7 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^initialization fails$`, s.initializationFails)
 	sc.Step(`^the provider state is "([^"]*)"$`, s.theProviderStateIs)
 	sc.Step(`^the initial CDN request has no "([^"]*)" header$`, s.theInitialCDNRequestHasNoHeader)
-	sc.Step(`^the (\d+)\. CDN request has the "([^"]*)" header "([^"]*)"$`, s.theCDNRequestHasTheHeader)
+	sc.Step(`^the (\d+)\. CDN request has the "([^"]*)" header `+quoted+`$`, s.theCDNRequestHasTheHeader)
 	sc.Step(`^the CDN has received (\d+) further requests?$`, s.theCDNHasReceivedFurtherRequests)
 	sc.Step(`^the CDN received (\d+) requests?$`, s.theCDNReceivedRequests)
 	sc.Step(`^the provider has an SSE connection to "([^"]*)"$`, s.theProviderHasAnSSEConnectionTo)
@@ -232,25 +233,18 @@ func (s *scenario) aMockServerIsRunning() error {
 			return err
 		}
 	}
-	s.options = []dynatrace.ProviderOption{
-		dynatrace.WithConfigOrigin(mock.origin),
-		dynatrace.WithMetricsOrigin(mock.origin),
-		dynatrace.WithMetricsFlushInterval(metricsFlushInterval),
-	}
-	return nil
-}
-
-// the mock always serves its SSE endpoints, so SSE-enabled means the plain mock server plus the harness timings
-func (s *scenario) aMockServerWithSSEEnabledIsRunning() error {
-	if err := s.aMockServerIsRunning(); err != nil {
-		return err
-	}
+	// every scenario runs with the harness timings; SSE stays on unless a scenario disables it
 	t, err := loadTimings()
 	if err != nil {
 		return err
 	}
 	s.connectedPollInterval = time.Duration(t.SSEConnectedPollIntervalMs) * time.Millisecond
-	s.options = append(s.options, dynatrace.WithSSEConnectedPollInterval(s.connectedPollInterval))
+	s.options = []dynatrace.ProviderOption{
+		dynatrace.WithConfigOrigin(mock.origin),
+		dynatrace.WithMetricsOrigin(mock.origin),
+		dynatrace.WithMetricsFlushInterval(metricsFlushInterval),
+		dynatrace.WithSSEConnectedPollInterval(s.connectedPollInterval),
+	}
 	return nil
 }
 
@@ -302,7 +296,7 @@ func (s *scenario) anInitializedReadyProviderServingTheFlagConfiguration(name, h
 	}
 	response := buildCDNResponse(http.StatusOK, body)
 	if header != "" {
-		response = response.withHeader(header, value)
+		response = response.withHeader(header, unquote(value))
 	}
 	s.sdkKey = baseKey
 	if err := s.setCDNResponses(response); err != nil {
@@ -372,7 +366,7 @@ func (s *scenario) theCDNRespondsWithStatusAndTheFlagConfigurationWithHeader(cod
 	if err != nil {
 		return err
 	}
-	return s.setCDNResponses(buildCDNResponse(code, body).withHeader(header, value))
+	return s.setCDNResponses(buildCDNResponse(code, body).withHeader(header, unquote(value)))
 }
 
 func (s *scenario) theCDNRespondsThenWithTheConfiguration(first, second int, name string) error {
@@ -503,6 +497,7 @@ func (s *scenario) theInitialCDNRequestHasNoHeader(header string) error {
 }
 
 func (s *scenario) theCDNRequestHasTheHeader(index int, header, value string) error {
+	value = unquote(value)
 	req, err := getNthCDNRequest(index - 1)
 	if err != nil {
 		return err
@@ -784,6 +779,14 @@ func totalRequests() int {
 		return requestCountUnavailable
 	}
 	return n
+}
+
+// unquote strips the outer quotes a quoted step argument was captured with.
+func unquote(arg string) string {
+	if len(arg) >= 2 && (arg[0] == '"' || arg[0] == '\'') && arg[len(arg)-1] == arg[0] {
+		return arg[1 : len(arg)-1]
+	}
+	return arg
 }
 
 // loadTimings returns the harness's adjusted timings.
