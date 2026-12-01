@@ -29,14 +29,22 @@ func TestMetricsAggregator_RecordsAfterVersionSet(t *testing.T) {
 	}])
 }
 
-func TestMetricsAggregator_DropsOnVersionMismatch(t *testing.T) {
+func TestMetricsAggregator_KeysByEvaluationVersionRegardlessOfSetVersion(t *testing.T) {
 	a := NewMetricsAggregator(DefaultMetricsHardCap)
-	a.SetVersion("v2")
-	a.Record("flag", "on", "targeting_match", "", 100, "v1") // stale per-eval version
-	assert.Equal(t, 0, a.Size(), "mismatch should drop even when the map is empty")
+	a.SetVersion("1741780900")
+	a.Record("flag", "on", "static", "", 100, "1741780800")
+	a.Record("flag", "on", "static", "", 100, "1741780900")
+	a.Record("flag", "on", "static", "", 100, "1741780900")
+	a.Record("flag", "on", "static", "", 100, "")
 
-	a.Record("flag", "on", "targeting_match", "", 100, "v2")
-	assert.Equal(t, 1, a.Size())
+	batch := a.Drain()
+	assert.Equal(t, "1741780900", batch.Version, "batch keeps the set version")
+	// no evaluation is dropped for differing from the set version
+	assert.Equal(t, map[EvaluationMetricKey]int64{
+		{Variant: "on", Reason: "static", TimestampSec: 100, Version: "1741780800"}: 1,
+		{Variant: "on", Reason: "static", TimestampSec: 100, Version: "1741780900"}: 2,
+		{Variant: "on", Reason: "static", TimestampSec: 100}:                        1,
+	}, batch.Evaluations["flag"])
 }
 
 func TestMetricsAggregator_BlankVersionIgnored(t *testing.T) {

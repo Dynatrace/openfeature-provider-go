@@ -37,6 +37,18 @@ const versionedFlagJSONv2 = `{
   }
 }`
 
+const perFlagVersionedJSON = `{
+  "metadata": {"version": "1741780900"},
+  "flags": {
+    "my-bool": {
+      "state": "ENABLED",
+      "variants": {"on": true, "off": false},
+      "defaultVariant": "on",
+      "metadata": {"version": "1741780800"}
+    }
+  }
+}`
+
 // metricsRecorder is a minimal stand-in for the Dynatrace metrics ingest endpoint.
 type metricsRecorder struct {
 	srv *httptest.Server
@@ -145,6 +157,32 @@ func TestProvider_SetsVersionOnInit(t *testing.T) {
 	defer p.Shutdown()
 
 	assert.Equal(t, "cfg-1", p.metricsAggregator.Version())
+}
+
+func TestProvider_BatchVersionIsSetVersionNotFlagVersion(t *testing.T) {
+	cdn := newTestServer(perFlagVersionedJSON, 200)
+	defer cdn.Close()
+	metrics := newMetricsRecorder()
+	defer metrics.srv.Close()
+
+	p := newMetricsProvider(t, cdn, metrics)
+	require.NoError(t, openfeature.SetNamedProviderAndWait("metrics-per-flag-version", p))
+
+	client := openfeature.NewClient("metrics-per-flag-version")
+	assert.True(t, client.Boolean(t.Context(), "my-bool", false, openfeature.EvaluationContext{}))
+	p.Shutdown() // final flush
+
+	require.Len(t, metrics.bodies, 1)
+	var payload struct {
+		Version     string `json:"version"`
+		Evaluations []struct {
+			Version string `json:"version"`
+		} `json:"evaluations"`
+	}
+	require.NoError(t, json.Unmarshal(metrics.bodies[0], &payload))
+	assert.Equal(t, "1741780900", payload.Version, "batch carries the set version")
+	require.Len(t, payload.Evaluations, 1)
+	assert.Equal(t, "1741780800", payload.Evaluations[0].Version, "record carries the flag version")
 }
 
 func TestProvider_ShutdownFlushesMetrics(t *testing.T) {

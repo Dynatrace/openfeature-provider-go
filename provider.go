@@ -5,6 +5,7 @@ package dynatrace
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -204,7 +205,6 @@ func (p *DynatraceProvider) Init(_ openfeature.EvaluationContext) error {
 			"key", p.config.publicKey(), "error", initErr)
 	} else {
 		p.setState(openfeature.ReadyState)
-		p.updateMetricsVersionFromFlagSet()
 	}
 
 	p.startBackgroundLoops()
@@ -239,6 +239,7 @@ func (p *DynatraceProvider) loadInitialConfig() error {
 	}
 	// applied: remember this response's ETag/Last-Modified so the first poll is conditional
 	p.fetcher.Commit(result.ETag, result.LastModified)
+	p.updateMetricsVersionFromFlagSet(result.Body)
 	return nil
 }
 
@@ -361,7 +362,7 @@ func (p *DynatraceProvider) commitFlags(result internal.FetchResult) ([]string, 
 	p.fetcher.Commit(result.ETag, result.LastModified)
 	after := flagsByKey(p.flagStore)
 
-	p.updateMetricsVersionFromFlagSet()
+	p.updateMetricsVersionFromFlagSet(result.Body)
 
 	changed := notifications.NewFromFlags(before, after)
 	if len(changed) == 0 {
@@ -390,23 +391,21 @@ func flagsByKey(s *store.Store) map[string]model.Flag {
 	return out
 }
 
-// updateMetricsVersionFromFlagSet reads the config version and sets it on the aggregator. It is
-// called after each config load; blank or absent versions are ignored.
+// updateMetricsVersionFromFlagSet reads the flag-set (config) version from an applied payload and sets it on
+// the aggregator. Blank, absent, or non-string versions are ignored.
 //
-// flagd-core merges flag-set-level metadata (which carries the config "version") into each flag's
-// metadata at load time rather than exposing it as a separate flag-set accessor, so the version is
-// read from a stored flag's metadata. This is the same source the metrics hook reads per
-// evaluation, and avoids evaluating every flag just to read one metadata key.
-func (p *DynatraceProvider) updateMetricsVersionFromFlagSet() {
-	flags, _, err := p.flagStore.GetAll(context.Background(), nil)
-	if err != nil {
-		slog.Debug("metrics: reading flag-set metadata reported an error", "error", err)
+// The set metadata is read from the payload itself: flagd-core merges it into each flag's metadata,
+// where a flag-level "version" overrides it, so a stored flag does not reliably carry the set version.
+func (p *DynatraceProvider) updateMetricsVersionFromFlagSet(body string) {
+	var payload struct {
+		Metadata map[string]any `json:"metadata"`
 	}
-	for _, f := range flags {
-		if version, ok := f.Metadata[versionMetadataKey].(string); ok && strings.TrimSpace(version) != "" {
-			p.metricsAggregator.SetVersion(version)
-			return
-		}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		slog.Debug("metrics: reading flag-set metadata failed", "error", err)
+		return
+	}
+	if version, ok := payload.Metadata[versionMetadataKey].(string); ok {
+		p.metricsAggregator.SetVersion(version)
 	}
 }
 

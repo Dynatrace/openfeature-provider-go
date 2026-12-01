@@ -20,6 +20,7 @@ type EvaluationMetricKey struct {
 	Reason       string
 	ErrorCode    string
 	TimestampSec int64
+	Version      string
 }
 
 // DrainedBatch is a snapshot of aggregated evaluations captured under a single config version.
@@ -32,11 +33,10 @@ type DrainedBatch struct {
 func (b DrainedBatch) IsEmpty() bool { return len(b.Evaluations) == 0 }
 
 // MetricsAggregator accumulates flag evaluations into compact
-// (flagKey -> (variant, reason, errorCode, 10s-bucket) -> count) buckets.
+// (flagKey -> (variant, reason, errorCode, 10s-bucket, version) -> count) buckets.
 //
-// All access is guarded by a single mutex. Records are gated on a config version: nothing
-// is counted until a version is observed, and per-evaluation versions that disagree with the
-// current batch version are dropped (so counts never straddle a config rotation).
+// All access is guarded by a single mutex. Nothing is counted until a config version is
+// observed; that version is reported batch-level, while each record keeps its own flag version.
 type MetricsAggregator struct {
 	mu               sync.Mutex
 	metrics          map[string]map[EvaluationMetricKey]int64
@@ -56,18 +56,14 @@ func NewMetricsAggregator(maxDistinctFlags int) *MetricsAggregator {
 	}
 }
 
-// Record aggregates a single evaluation. evalVersion is the per-evaluation version read from
-// flag metadata (may be empty). The record is dropped when: no config version has been
-// observed yet; the per-evaluation version disagrees with the current batch version; or the
-// flag is newly-seen and the hard cap is reached.
-func (a *MetricsAggregator) Record(flagKey, variant, reason, errorCode string, timestampSec int64, evalVersion string) {
+// Record aggregates a single evaluation. evaluationVersion is the per-evaluation version read from
+// flag metadata (may be empty) and is part of the bucket key. The record is dropped when no
+// config version has been observed yet, or the flag is newly-seen and the hard cap is reached.
+func (a *MetricsAggregator) Record(flagKey, variant, reason, errorCode string, timestampSec int64, evaluationVersion string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	if a.version == "" {
-		return
-	}
-	if evalVersion != "" && evalVersion != a.version {
 		return
 	}
 
@@ -84,10 +80,11 @@ func (a *MetricsAggregator) Record(flagKey, variant, reason, errorCode string, t
 		Reason:       reason,
 		ErrorCode:    errorCode,
 		TimestampSec: timestampSec,
+		Version:      evaluationVersion,
 	}]++
 }
 
-// SetVersion sets the current batch version. Blank values are ignored (never clears the version).
+// SetVersion sets the config version reported as the batch-level version. Blank values are ignored (never clears the version).
 func (a *MetricsAggregator) SetVersion(v string) {
 	if strings.TrimSpace(v) == "" {
 		return

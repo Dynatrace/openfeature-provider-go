@@ -11,7 +11,7 @@ import (
 const (
 	// defaultVariant is the sentinel recorded when a real variant is unavailable.
 	defaultVariant = "__default__"
-	// versionMetadataKey is the flag-metadata key carrying the per-evaluation config version.
+	// versionMetadataKey is the flag-metadata key carrying the per-evaluation flag version.
 	versionMetadataKey = "version"
 
 	reasonError   = "error"
@@ -118,14 +118,14 @@ func bucketTimestamp(t time.Time) int64 {
 	return sec - (sec % bucketSeconds)
 }
 
-// readVersion extracts the per-evaluation config version from flag metadata, returning "" when
-// absent or unreadable.
+// readVersion extracts the per-evaluation flag version from flag metadata, returning "" when
+// absent or not a string.
 func readVersion(metadata openfeature.FlagMetadata) string {
 	if metadata == nil {
 		return ""
 	}
 	v, err := metadata.GetString(versionMetadataKey)
-	if err != nil {
+	if err != nil || strings.TrimSpace(v) == "" {
 		return ""
 	}
 	return v

@@ -248,7 +248,7 @@ func TestMetricsFlusher_PayloadShape(t *testing.T) {
 
 	agg := NewMetricsAggregator(DefaultMetricsHardCap)
 	agg.SetVersion("v9")
-	agg.Record("header", "control", "targeting_match", "", 1741780820, "")
+	agg.Record("header", "control", "targeting_match", "", 1741780820, "1741780700")
 	agg.Record("missing", "__default__", "error", "flag_not_found", 1741780820, "")
 
 	f := newTestFlusher(fi, agg, time.Hour, DefaultMetricsSoftCap)
@@ -286,9 +286,12 @@ func TestMetricsFlusher_PayloadShape(t *testing.T) {
 	assert.Equal(t, float64(1), success["count"])
 	_, hasErrorCode := success["errorCode"]
 	assert.False(t, hasErrorCode, "errorCode must be omitted on success")
+	assert.Equal(t, "1741780700", success["version"])
 
 	assert.Equal(t, "flag_not_found", errored["errorCode"])
 	assert.Equal(t, "error", errored["evaluationReason"])
+	_, hasVersion := errored["version"]
+	assert.False(t, hasVersion, "version must be omitted when the evaluation has none")
 }
 
 func TestMetricsFlusher_CancelIsIdempotent(t *testing.T) {
