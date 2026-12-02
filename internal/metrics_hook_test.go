@@ -75,17 +75,33 @@ func TestMetricsHook_NormalizationTable(t *testing.T) {
 }
 
 func TestMetricsHook_ReadsVersionFromMetadata(t *testing.T) {
-	a := NewMetricsAggregator(DefaultMetricsHardCap)
-	a.SetVersion("v2")
-	h := NewMetricsHook(a, fixedClock(100), nil)
+	cases := []struct {
+		name     string
+		metadata openfeature.FlagMetadata
+		want     string
+	}{
+		{"differs from set version", openfeature.FlagMetadata{"version": "1741780800"}, "1741780800"},
+		{"matches set version", openfeature.FlagMetadata{"version": "1741780900"}, "1741780900"},
+		{"absent", openfeature.FlagMetadata{}, ""},
+		{"empty string", openfeature.FlagMetadata{"version": ""}, ""},
+		{"whitespace", openfeature.FlagMetadata{"version": "  "}, ""},
+		{"not a string", openfeature.FlagMetadata{"version": 1741780800}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewMetricsAggregator(DefaultMetricsHardCap)
+			a.SetVersion("1741780900")
+			h := NewMetricsHook(a, fixedClock(100), nil)
+			d := details("flag", "on", openfeature.StaticReason, "", "")
+			d.FlagMetadata = tc.metadata
+			h.Finally(context.Background(), boolHookContext("flag"), d, openfeature.HookHints{})
 
-	// per-eval version v1 mismatches the aggregator's v2 -> dropped
-	h.Finally(context.Background(), boolHookContext("flag"), details("flag", "on", openfeature.StaticReason, "", "v1"), openfeature.HookHints{})
-	assert.Equal(t, 0, a.Size())
-
-	// matching version -> recorded
-	h.Finally(context.Background(), boolHookContext("flag"), details("flag", "on", openfeature.StaticReason, "", "v2"), openfeature.HookHints{})
-	assert.Equal(t, 1, a.Size())
+			batch := a.Drain()
+			assert.Equal(t, int64(1), batch.Evaluations["flag"][EvaluationMetricKey{
+				Variant: "on", Reason: "static", TimestampSec: 100, Version: tc.want,
+			}])
+		})
+	}
 }
 
 func TestMetricsHook_FallsBackToHookContextFlagKey(t *testing.T) {

@@ -261,11 +261,12 @@ type metricEvaluation struct {
 	ErrorCode        string `json:"errorCode,omitempty"`
 	TimestampSec     int64  `json:"timestampSec"`
 	Count            int64  `json:"count"`
+	Version          string `json:"version,omitempty"`
 }
 
 // buildMetricsPayload serializes a drained batch into the ingest JSON shape. The field names and
 // structure must match the Java and Python providers (all three post to the same endpoint); the
-// evaluations array order is not significant. errorCode is omitted when empty.
+// evaluations array order is not significant. errorCode and version are omitted when empty.
 func buildMetricsPayload(batch DrainedBatch, sdkVersion, providerName string) ([]byte, error) {
 	evaluations := make([]metricEvaluation, 0, len(batch.Evaluations))
 	for flagKey, buckets := range batch.Evaluations {
@@ -277,6 +278,7 @@ func buildMetricsPayload(batch DrainedBatch, sdkVersion, providerName string) ([
 				ErrorCode:        key.ErrorCode,
 				TimestampSec:     key.TimestampSec,
 				Count:            count,
+				Version:          key.Version,
 			})
 		}
 	}
