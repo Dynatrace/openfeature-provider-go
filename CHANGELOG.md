@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/Dynatrace/openfeature-provider-go/compare/v0.2.0-alpha...v0.3.0) (2026-12-03)
+
+
+### ✨ New Features
+
+* send per-evaluation flag version in metrics ([#53](https://github.com/Dynatrace/openfeature-provider-go/issues/53)) ([782b892](https://github.com/Dynatrace/openfeature-provider-go/commit/782b8924fe9f9766b9f2876cf8a7789baaf29b37))
+
+
+### 🧹 Chore
+
+* drop alpha prerelease; release-as next minor ([#55](https://github.com/Dynatrace/openfeature-provider-go/issues/55)) ([7b97c48](https://github.com/Dynatrace/openfeature-provider-go/commit/7b97c48ab0f9be347ee0ded573b9ca73b39d09e0))
+
 ## [0.2.0-alpha](https://github.com/Dynatrace/openfeature-provider-go/compare/v0.1.1-alpha...v0.2.0-alpha) (2026-11-24)
 
 
