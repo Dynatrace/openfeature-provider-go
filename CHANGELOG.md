@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/Dynatrace/openfeature-provider-go/compare/v0.3.0...v0.3.1) (2026-12-07)
+
+
+### 🧹 Chore
+
+* remove one-off release-as overrides ([#56](https://github.com/Dynatrace/openfeature-provider-go/issues/56)) ([c7c0dc4](https://github.com/Dynatrace/openfeature-provider-go/commit/c7c0dc41d4472f32564636cbe6a76fc545df7866))
+
 ## [0.3.0](https://github.com/Dynatrace/openfeature-provider-go/compare/v0.2.0-alpha...v0.3.0) (2026-12-03)
 
 
