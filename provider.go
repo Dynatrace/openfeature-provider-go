@@ -61,8 +61,9 @@ type DynatraceProvider struct {
 	// sseConnectedPollInterval is the poll cadence while the SSE stream is connected and the last fetch
 	// succeeded; pollInterval applies otherwise
 	sseConnectedPollInterval time.Duration
-	// sseConnected is set once the stream is established; it is read by the state loop to pick the cadence
-	sseConnected atomic.Bool
+	cadenceMu                sync.Mutex
+	sseConnected             bool
+	currentInterval          time.Duration
 
 	state             atomic.Pointer[openfeature.State]
 	successChan       chan internal.FetchResult
@@ -72,7 +73,8 @@ type DynatraceProvider struct {
 	pollDoneChan      <-chan struct{}
 	sseDisabled       bool
 	sseMu             sync.Mutex
-	sseStop           func()
+	sse               *sseStream
+	sseRetry          internal.SSEOptions
 	sseStopped        bool
 	sseUnusableLogged bool
 	stateLoopDoneChan chan struct{}
@@ -120,11 +122,25 @@ func withLookupEnv(fn func(string) (string, bool)) ProviderOption {
 	return func(p *DynatraceProvider) { p.lookupEnv = fn }
 }
 
+// withSSERetry overrides the SSE reconnect delays. Exposed for testing.
+func withSSERetry(initial, maxDelay time.Duration) ProviderOption {
+	return func(p *DynatraceProvider) {
+		p.sseRetry = internal.SSEOptions{InitialRetry: initial, MaxRetry: maxDelay}
+	}
+}
+
 // WithSSEConnectedPollInterval overrides the poll cadence used while the SSE stream is connected and the latest
 // fetch succeeded (default 10 minutes). Not meant for production: the cadence is fixed by spec and the option exists so labs and test suites
 // can observe it without waiting minutes.
 func WithSSEConnectedPollInterval(d time.Duration) ProviderOption {
 	return func(p *DynatraceProvider) { p.sseConnectedPollInterval = d }
+}
+
+// WithGracePeriod overrides how long the provider stays STALE after a failed fetch before it goes to ERROR
+// (default 1 minute). Not meant for production: the period is fixed by spec and the option exists so labs and
+// test suites can observe it without waiting minutes.
+func WithGracePeriod(d time.Duration) ProviderOption {
+	return func(p *DynatraceProvider) { p.gracePeriod = d }
 }
 
 // WithEvaluator injects a custom flagd-core evaluator. Exposed for testing.
@@ -237,7 +253,7 @@ func (p *DynatraceProvider) Init(_ openfeature.EvaluationContext) error {
 	if initErr != nil {
 		return initErr
 	}
-	p.ensureSSEStarted(body)
+	p.syncSSE(body)
 	slog.Info("dynatrace provider initialized", "key", p.config.publicKey())
 	return nil
 }
@@ -269,50 +285,92 @@ func (p *DynatraceProvider) loadInitialConfig() (string, error) {
 	return result.Body, nil
 }
 
-// stopSSE closes the stream, waits for it to finish, and prevents any later start.
-func (p *DynatraceProvider) stopSSE() {
-	p.sseMu.Lock()
-	p.sseStopped = true
-	stop := p.sseStop
-	p.sseMu.Unlock()
-	if stop != nil {
-		stop()
-	}
+// sseStream is one opened SSE stream. Its callbacks act only while it is the provider's current stream, so a
+// replaced or closed stream cannot change the cadence or trigger a fetch.
+type sseStream struct {
+	url  string
+	stop func()
 }
 
-// ensureSSEStarted opens the SSE stream the config advertises, at most once. It is called after every applied
-// config, so a provider whose initial fetch failed still opens the stream after its first successful poll.
-// It does nothing if SSE is disabled, no usable stream is advertised, or the provider has shut down.
-func (p *DynatraceProvider) ensureSSEStarted(body string) {
+// syncSSE makes the open stream match the one the config advertises. It is called after every applied config,
+// so a provider whose initial fetch failed still opens the stream after its first successful poll, a moved
+// stream is reopened at its new URL, and a withdrawn one is closed. It does nothing if SSE is disabled or the
+// provider has shut down.
+func (p *DynatraceProvider) syncSSE(body string) {
 	if p.sseDisabled {
 		return
 	}
+	old := p.swapSSE(body)
+	if old != nil {
+		// outside sseMu: the stream's callbacks take it, so waiting for the stream under it would deadlock
+		old.stop()
+	}
+}
+
+// swapSSE opens or closes the current stream as the config requires and returns the stream to stop, if any.
+func (p *DynatraceProvider) swapSSE(body string) *sseStream {
 	p.sseMu.Lock()
 	defer p.sseMu.Unlock()
-	if p.sseStop != nil || p.sseStopped {
-		return
+	if p.sseStopped {
+		return nil
 	}
 	sseURL, advertised := internal.ParseSSEURL(body, internal.OriginOf(p.config.cdnURL))
-	if sseURL == "" {
-		// the URL is not logged because it can carry credentials
-		if advertised && !p.sseUnusableLogged {
-			p.sseUnusableLogged = true
-			slog.Warn("advertised sse stream is unusable; using polling only")
-		}
-		return
+	// the URL is not logged unmasked because it can carry credentials
+	if sseURL == "" && advertised && !p.sseUnusableLogged {
+		p.sseUnusableLogged = true
+		slog.Warn("advertised sse stream is unusable; using polling only")
 	}
+	old := p.sse
+	switch {
+	case old != nil && old.url == sseURL:
+		return nil
+	case old == nil && sseURL == "":
+		return nil
+	case sseURL == "":
+		slog.Info("config no longer advertises an sse stream; using polling only")
+		p.sse = nil
+	case old != nil:
+		slog.Info("sse stream url rotated; reconnecting", "url", internal.MaskURL(sseURL))
+		p.sse = p.openSSE(sseURL)
+	default:
+		slog.Info("opening sse stream", "url", internal.MaskURL(sseURL))
+		p.sse = p.openSSE(sseURL)
+	}
+	if old != nil {
+		p.setSSEConnected(false)
+	}
+	return old
+}
+
+// openSSE starts a stream whose callbacks are bound to it.
+func (p *DynatraceProvider) openSSE(sseURL string) *sseStream {
+	s := &sseStream{url: sseURL}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := internal.RunSSE(ctx, sseURL, internal.SSEOptions{Client: p.sseHTTPClient()}, p.onSSEConnected,
-		p.onSSEMessage)
-	p.sseStop = func() {
+	opts := p.sseRetry
+	opts.Client = p.sseHTTPClient()
+	done := internal.RunSSE(ctx, sseURL, opts,
+		func() { p.onSSEConnected(s) },
+		func() { p.onSSEDisconnected(s) },
+		func(msg internal.SSEMessage) { p.onSSEMessage(s, msg) })
+	s.stop = func() {
 		cancel()
 		<-done
 	}
-	slog.Info("opening sse stream", "url", internal.MaskURL(sseURL))
+	return s
+}
+
+// lockIfCurrent takes sseMu and reports whether s is still the current stream; the caller must unlock.
+func (p *DynatraceProvider) lockIfCurrent(s *sseStream) bool {
+	p.sseMu.Lock()
+	return p.sse == s
 }
 
 // onSSEMessage fetches on a refetchConfig message; the message itself carries no flags.
-func (p *DynatraceProvider) onSSEMessage(msg internal.SSEMessage) {
+func (p *DynatraceProvider) onSSEMessage(s *sseStream, msg internal.SSEMessage) {
+	defer p.sseMu.Unlock()
+	if !p.lockIfCurrent(s) {
+		return
+	}
 	if msg.Type != internal.SSETypeRefetchConfig {
 		slog.Debug("ignoring sse message", "type", msg.Type)
 		return
@@ -322,12 +380,63 @@ func (p *DynatraceProvider) onSSEMessage(msg internal.SSEMessage) {
 	p.poller.RequestOutOfBandFetch(msg.LastModified, msg.HasLastModified)
 }
 
-// onSSEConnected runs when the stream is established: a change may have been announced before it was, so it
-// fetches once now. The cadence is not changed here; the state loop relaxes it once that fetch succeeds.
-func (p *DynatraceProvider) onSSEConnected() {
+// onSSEConnected runs on every (re)connect: a change may have been announced while the stream was down, so
+// it fetches once now. The cadence is not changed here; it relaxes once a fetch succeeds.
+func (p *DynatraceProvider) onSSEConnected(s *sseStream) {
+	defer p.sseMu.Unlock()
+	if !p.lockIfCurrent(s) {
+		return
+	}
 	slog.Info("sse connected; fetching to catch up")
-	p.sseConnected.Store(true)
+	p.setSSEConnected(true)
 	p.poller.RequestOutOfBandFetch(0, false)
+}
+
+// onSSEDisconnected switches to the fast cadence; the stream reconnects on its own. The provider state is
+// not touched: it follows fetch outcomes only.
+func (p *DynatraceProvider) onSSEDisconnected(s *sseStream) {
+	defer p.sseMu.Unlock()
+	if !p.lockIfCurrent(s) {
+		return
+	}
+	if p.setSSEConnected(false) {
+		slog.Warn("sse disconnected; polling at the fast cadence until it reconnects", "interval", p.pollInterval)
+	}
+}
+
+// setSSEConnected records whether the stream is connected and reports whether that changed. Losing the
+// stream switches to the fast cadence at once; a new connection waits for a successful fetch to relax it.
+func (p *DynatraceProvider) setSSEConnected(connected bool) bool {
+	p.cadenceMu.Lock()
+	defer p.cadenceMu.Unlock()
+	if p.sseConnected == connected {
+		return false
+	}
+	p.sseConnected = connected
+	if !connected {
+		p.setPollIntervalLocked(p.pollInterval)
+	}
+	return true
+}
+
+// onFetchOutcome picks the cadence after a fetch: relaxed only if it succeeded while SSE is connected.
+func (p *DynatraceProvider) onFetchOutcome(ok bool) {
+	p.cadenceMu.Lock()
+	defer p.cadenceMu.Unlock()
+	want := p.pollInterval
+	if ok && p.sseConnected {
+		want = p.sseConnectedPollInterval
+	}
+	p.setPollIntervalLocked(want)
+}
+
+func (p *DynatraceProvider) setPollIntervalLocked(want time.Duration) {
+	if want == p.currentInterval {
+		return
+	}
+	p.currentInterval = want
+	slog.Info("changing poll interval", "interval", want, "sse_connected", p.sseConnected)
+	p.poller.SetInterval(want)
 }
 
 // sseHTTPClient returns the injected HTTP client without its timeout, which would cut the long-lived stream.
@@ -341,10 +450,23 @@ func (p *DynatraceProvider) sseHTTPClient() *http.Client {
 	return &client
 }
 
+// stopSSE closes the stream, waits for it to finish, and prevents any later start.
+func (p *DynatraceProvider) stopSSE() {
+	p.sseMu.Lock()
+	p.sseStopped = true
+	s := p.sse
+	p.sse = nil
+	p.sseMu.Unlock()
+	if s != nil {
+		s.stop()
+	}
+}
+
 // startBackgroundLoops starts the state loop, the polling timer and the metrics flusher. The
 // polling timer starts only once the initial fetch has settled, so it never contends with it
 // (providers.md 3.1).
 func (p *DynatraceProvider) startBackgroundLoops() {
+	p.currentInterval = p.pollInterval
 	p.stateLoopDoneChan = make(chan struct{})
 	go p.stateLoop()
 
@@ -563,24 +685,9 @@ func (p *DynatraceProvider) stateLoop() {
 		close(p.stateLoopDoneChan)
 	}()
 
-	// tracks the interval the poller currently runs at
-	interval := p.pollInterval
-	setPollInterval := func(fetchOK bool) {
-		want := p.pollInterval
-		if fetchOK && p.sseConnected.Load() {
-			want = p.sseConnectedPollInterval
-		}
-		if want == interval {
-			return
-		}
-		interval = want
-		slog.Info("changing poll interval", "interval", want, "sse_connected", p.sseConnected.Load(), "fetch_ok", fetchOK)
-		p.poller.SetInterval(want)
-	}
-
 	// fail handles a poll or commit failure: from non-Ready it just logs; from Ready it goes Stale, emits, and arms grace
 	fail := func(reason string) {
-		setPollInterval(false)
+		p.onFetchOutcome(false)
 		if prev := p.getState(); prev != openfeature.ReadyState {
 			slog.Warn("fetch failed", "state", prev, "reason", reason)
 			return
@@ -606,11 +713,11 @@ func (p *DynatraceProvider) stateLoop() {
 					continue
 				}
 				changed = keys
-				// starts the stream after a failed init, when there was no config to read it from
-				p.ensureSSEStarted(result.Body)
+				// follows the stream the new config advertises; after a failed init this opens it
+				p.syncSSE(result.Body)
 			}
 			// a 304 also counts: the applied config is confirmed current
-			setPollInterval(true)
+			p.onFetchOutcome(true)
 			stopGrace()
 			// NotReady covers a failed init: the first successful poll brings the provider up, so it must emit PROVIDER_READY
 			if prev := p.getState(); prev != openfeature.ReadyState {
