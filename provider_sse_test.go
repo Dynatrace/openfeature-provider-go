@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dynatrace/openfeature-provider-go/internal"
 	openfeature "github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,28 +47,24 @@ type sseEnv struct {
 	ifNoneMatch atomic.Value
 	// messages are sent to the connected stream as data lines
 	messages chan string
+	// refuseStream makes every stream path answer 503, while true
+	refuseStream atomic.Bool
+	streamMu     sync.Mutex
+	// drop ends every open stream when closed (see dropStreams)
+	drop chan struct{}
+	// pathClients counts the open streams per path; every path starting with /sse is a stream
+	pathClients map[string]int
 }
 
 func newSSEEnv(t *testing.T, configBody func(origin string) string) *sseEnv {
 	t.Helper()
-	env := &sseEnv{configBody: configBody, messages: make(chan string, 8)}
+	env := &sseEnv{
+		configBody: configBody, messages: make(chan string, 8), drop: make(chan struct{}), pathClients: map[string]int{},
+	}
 	env.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/sse" {
-			env.clients.Add(1)
-			env.total.Add(1)
-			defer env.clients.Add(-1)
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			for {
-				select {
-				case data := <-env.messages:
-					fmt.Fprintf(w, "data: %s\n\n", data)
-					w.(http.Flusher).Flush()
-				case <-r.Context().Done():
-					return
-				}
-			}
+		if strings.HasPrefix(r.URL.Path, "/sse") {
+			env.serveStream(w, r)
+			return
 		}
 		env.ifNoneMatch.Store(r.Header.Get("If-None-Match"))
 		env.configRequests.Add(1)
@@ -95,6 +92,54 @@ func newSSEEnv(t *testing.T, configBody func(origin string) string) *sseEnv {
 	return env
 }
 
+func (e *sseEnv) serveStream(w http.ResponseWriter, r *http.Request) {
+	if e.refuseStream.Load() {
+		http.Error(w, "stream unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	e.streamMu.Lock()
+	drop := e.drop
+	e.pathClients[r.URL.Path]++
+	e.streamMu.Unlock()
+	e.clients.Add(1)
+	e.total.Add(1)
+	defer func() {
+		e.clients.Add(-1)
+		e.streamMu.Lock()
+		e.pathClients[r.URL.Path]--
+		e.streamMu.Unlock()
+	}()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	w.(http.Flusher).Flush()
+	for {
+		select {
+		case data := <-e.messages:
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			w.(http.Flusher).Flush()
+		case <-drop:
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// dropStreams ends every open stream; the provider reconnects unless refuseStream is set.
+func (e *sseEnv) dropStreams() {
+	e.streamMu.Lock()
+	defer e.streamMu.Unlock()
+	close(e.drop)
+	e.drop = make(chan struct{})
+}
+
+// clientsOn is the number of open streams on path.
+func (e *sseEnv) clientsOn(path string) int {
+	e.streamMu.Lock()
+	defer e.streamMu.Unlock()
+	return e.pathClients[path]
+}
+
 // configWithEventStreams serves a one-flag config; {origin} in eventStreams stands for the serving origin.
 func configWithEventStreams(eventStreams string) func(string) string {
 	return func(origin string) string {
@@ -118,6 +163,7 @@ func (e *sseEnv) provider(t *testing.T, opts ...ProviderOption) *DynatraceProvid
 		WithConfigOrigin(e.URL),
 		WithHTTPClient(e.Client()),
 		withPollInterval(500 * time.Millisecond),
+		withSSERetry(10*time.Millisecond, 50*time.Millisecond),
 	}, opts...)
 	p, err := NewProvider(validSDKKey, all...)
 	require.NoError(t, err)
@@ -392,4 +438,143 @@ func TestProvider_SSE_OtherMessagesFetchNothing(t *testing.T) {
 
 	assert.Never(t, func() bool { return env.configRequests.Load() > 2 }, 300*time.Millisecond, sseTestStep,
 		"only refetchConfig messages trigger a fetch")
+}
+
+// drainedEvents empties the provider's event channel and returns the event types it held.
+func drainedEvents(p *DynatraceProvider) []openfeature.EventType {
+	var types []openfeature.EventType
+	for {
+		select {
+		case e := <-p.EventChannel():
+			types = append(types, e.EventType)
+		default:
+			return types
+		}
+	}
+}
+
+func TestProvider_SSE_DropSwitchesToTheShortCadenceAndStaysReady(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(time.Hour))
+	initProvider(t, p)
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) == 0 }, sseTestWait, sseTestStep,
+		"polling relaxes once connected")
+	drainedEvents(p)
+
+	env.refuseStream.Store(true)
+	env.dropStreams()
+
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) >= 5 }, sseTestWait, sseTestStep,
+		"a lost stream must restore the short cadence at once, without waiting for an hour-long tick")
+	assert.Equal(t, openfeature.ReadyState, p.getState())
+	assert.Empty(t, drainedEvents(p), "a disconnect emits no event")
+}
+
+func TestProvider_SSE_ReconnectCatchesUpAndRelaxesAgain(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(time.Hour))
+	initProvider(t, p)
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) == 0 }, sseTestWait, sseTestStep)
+	env.refuseStream.Store(true)
+	env.dropStreams()
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) >= 5 }, sseTestWait, sseTestStep)
+
+	env.refuseStream.Store(false)
+
+	require.Eventually(t, func() bool { return env.clients.Load() == 1 }, sseTestWait, sseTestStep, "reconnected")
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) == 0 }, sseTestWait, sseTestStep,
+		"the reconnect's catch-up fetch relaxes polling again")
+	assert.Equal(t, openfeature.ReadyState, p.getState())
+}
+
+func TestProvider_SSE_EveryReconnectTriggersACatchUpFetch(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	// neither cadence ticks, so every request after init is a catch-up
+	initProvider(t, env.provider(t, withPollInterval(time.Hour), WithSSEConnectedPollInterval(time.Hour)))
+	require.Eventually(t, func() bool { return env.configRequests.Load() == 2 }, sseTestWait, sseTestStep)
+
+	for want := int32(3); want <= 4; want++ {
+		env.dropStreams()
+		require.Eventually(t, func() bool { return env.configRequests.Load() == want && env.clients.Load() == 1 },
+			sseTestWait, sseTestStep, "reconnect %d catches up once", want-2)
+	}
+}
+
+func TestProvider_SSE_RotatedURLReopensTheStreamThere(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	connectedProvider(t, env)
+	rotated := configWithEventStreams(`[{"type":"sse","url":"{origin}/sse-rotated"}]`)(env.URL)
+	env.nextConfig.Store(&rotated)
+
+	env.messages <- `{"type":"refetchConfig"}`
+
+	require.Eventually(t, func() bool { return env.clientsOn("/sse-rotated") == 1 && env.clientsOn("/sse") == 0 },
+		sseTestWait, sseTestStep, "the old stream is closed and the new one opened")
+	// the new stream's catch-up fetch sees the same URL again, which must settle
+	require.Never(t, func() bool { return env.total.Load() > 2 }, 300*time.Millisecond, sseTestStep,
+		"no reconnect loop")
+}
+
+func TestProvider_SSE_WithdrawnStreamIsClosedAndPollingSpeedsUp(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(cadenceSlow))
+	initProvider(t, p)
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) <= 3 }, sseTestWait, sseTestStep)
+	withdrawn := configWithEventStreams(`[]`)(env.URL)
+	env.nextConfig.Store(&withdrawn)
+
+	require.Eventually(t, func() bool { return env.clients.Load() == 0 }, sseTestWait, sseTestStep, "the stream is closed")
+	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) >= 5 }, sseTestWait, sseTestStep,
+		"without a stream polling returns to the short cadence")
+	assert.Equal(t, openfeature.ReadyState, p.getState())
+	assert.Equal(t, int32(1), env.total.Load(), "no stream is reopened")
+}
+
+func TestProvider_SSE_CallbacksOfAReplacedStreamAreIgnored(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	p := connectedProvider(t, env)
+	replaced := &sseStream{url: env.URL + "/sse"}
+
+	p.onSSEDisconnected(replaced)
+	p.onSSEMessage(replaced, internal.SSEMessage{Type: internal.SSETypeRefetchConfig})
+	p.onSSEConnected(replaced)
+
+	p.cadenceMu.Lock()
+	connected := p.sseConnected
+	p.cadenceMu.Unlock()
+	assert.True(t, connected, "a replaced stream's disconnect must not change the cadence")
+	assert.Never(t, func() bool { return env.configRequests.Load() > 2 }, 300*time.Millisecond, sseTestStep,
+		"a replaced stream's message or connect must not fetch")
+}
+
+func TestProvider_SSE_FailingFetchesWhileConnectedGoStaleThenErrorAfterTheGracePeriod(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	p := env.provider(t, withPollInterval(time.Hour), WithGracePeriod(200*time.Millisecond))
+	initProvider(t, p)
+	require.Eventually(t, func() bool { return env.clients.Load() == 1 && env.configRequests.Load() == 2 },
+		sseTestWait, sseTestStep)
+	drainedEvents(p)
+	env.rejectConfig.Store(true)
+
+	env.messages <- `{"type":"refetchConfig"}`
+
+	require.Eventually(t, func() bool { return p.getState() == openfeature.StaleState }, sseTestWait, sseTestStep)
+	var events []openfeature.EventType
+	require.Eventually(t, func() bool {
+		events = append(events, drainedEvents(p)...)
+		return len(events) >= 2
+	}, sseTestWait, sseTestStep)
+	assert.Equal(t, []openfeature.EventType{openfeature.ProviderStale, openfeature.ProviderError}, events)
+	assert.Equal(t, openfeature.ErrorState, p.getState())
+	assert.Equal(t, int32(1), env.clients.Load(), "the stream stays connected")
+}
+
+func TestNewProvider_GracePeriodDefaultsToOneMinute(t *testing.T) {
+	p, err := NewProvider(validSDKKey)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, p.gracePeriod)
+
+	p, err = NewProvider(validSDKKey, WithGracePeriod(5*time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Second, p.gracePeriod)
 }
