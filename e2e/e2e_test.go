@@ -41,6 +41,8 @@ const (
 	stableWindow = 2 * time.Second
 	// time a state change may take to arrive, since state rides OpenFeature events
 	stateTimeout = 2 * time.Second
+	// time an event may take to reach the client after the step that caused it
+	eventTimeout = 5 * time.Second
 	// slack added when sleeping to a tick boundary, so the tick has fired by the time we look
 	tickMargin = 500 * time.Millisecond
 	// how long before a tick boundary a re-fetch is requested, so it is still running when the tick fires
@@ -79,6 +81,10 @@ const (
 	sseConnectTimeout = 5 * time.Second
 	// covers the previous scenario's provider closing its stream
 	sseDrainTimeout = 5 * time.Second
+	// covers the reconnect backoff after an outage: delays double from 1s, so a few seconds down can mean ~8s waits
+	sseReconnectTimeout = 45 * time.Second
+	// the poll cadence while no stream is connected
+	sseDisconnectedPollInterval = pollInterval
 )
 
 var (
@@ -103,9 +109,6 @@ func TestE2E(t *testing.T) {
 			Paths:    []string{filepath.Join(harnessDir, "gherkin")},
 			Strict:   true,
 			TestingT: t,
-			// SSE groups are enabled as the provider gains the behaviour they exercise; single-flight needs
-			// an SSE-triggered re-fetch
-			Tags: "~@sse,@discovery,@connect,@message",
 		},
 	}
 	if suite.Run() != 0 {
@@ -132,19 +135,29 @@ type scenario struct {
 	// Retry-After the CDN was set up with, so a scenario can wait that window out
 	retryAfter time.Duration
 	// poll interval while the SSE stream is connected, from the harness timings
-	connectedPollInterval time.Duration
+	sseConnectedPollInterval time.Duration
+	// how long the provider stays STALE before ERROR, from the harness timings
+	gracePeriod time.Duration
 	// set when the scenario disables SSE, so an advertised stream is not expected to connect
 	sseDisabled bool
 
-	// flag changes of every configuration-changed event the client received
-	changesMu     sync.Mutex
-	configChanges [][]string
+	// provider events seen on this scenario's client, in arrival order
+	eventsMu sync.Mutex
+	events   []recordedEvent
+	// index into events; each "a PROVIDER_* event is emitted" step consumes one
+	eventCursor int
+}
+
+type recordedEvent struct {
+	eventType openfeature.EventType
+	details   openfeature.EventDetails
 }
 
 // timings are the harness's adjusted timings: every scenario runs with these, and all other timings stay at
 // production defaults.
 type timings struct {
 	SSEConnectedPollIntervalMs int64 `json:"SSE_CONNECTED_POLL_INTERVAL_MS"`
+	GracePeriodMs              int64 `json:"GRACE_PERIOD_MS"`
 }
 
 func initializeScenario(sc *godog.ScenarioContext) {
@@ -153,15 +166,20 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Before(func(ctx context.Context, _ *godog.Scenario) (context.Context, error) {
 		s.domain = fmt.Sprintf("e2e-test-%d", scenarioSeq.Add(1))
 		s.client = openfeature.NewClient(s.domain)
-		s.changesMu.Lock()
-		s.configChanges = nil
-		s.changesMu.Unlock()
-		onChange := func(details openfeature.EventDetails) {
-			s.changesMu.Lock()
-			defer s.changesMu.Unlock()
-			s.configChanges = append(s.configChanges, details.FlagChanges)
+		s.eventsMu.Lock()
+		s.events = nil
+		s.eventCursor = 0
+		s.eventsMu.Unlock()
+		for _, eventType := range []openfeature.EventType{
+			openfeature.ProviderReady, openfeature.ProviderConfigChange, openfeature.ProviderStale, openfeature.ProviderError,
+		} {
+			record := func(details openfeature.EventDetails) {
+				s.eventsMu.Lock()
+				defer s.eventsMu.Unlock()
+				s.events = append(s.events, recordedEvent{eventType: eventType, details: details})
+			}
+			s.client.AddHandler(eventType, &record)
 		}
-		s.client.AddHandler(openfeature.ProviderConfigChange, &onChange)
 		if mock != nil {
 			// the previous scenario's provider is shut down, but the mock notices its closed stream a moment later
 			if err := waitFor(sseDrainTimeout, func() bool { return sseClients() == 0 }); err != nil {
@@ -199,6 +217,10 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^the server emits an SSE message '([^']*)'$`, s.theServerEmitsAnSSEMessage)
 	sc.Step(`^the Retry-After window expires$`, s.theRetryAfterWindowExpires)
 	sc.Step(`^an SSE re-fetch is triggered shortly before the next poll tick$`, s.anSSERefetchIsTriggeredShortlyBeforeTheNextPollTick)
+	sc.Step(`^the SSE stream drops for (\d+) seconds and reconnects$`, s.theSSEStreamDropsForSecondsAndReconnects)
+	sc.Step(`^the SSE stream drops and stays down$`, s.theSSEStreamDropsAndStaysDown)
+	sc.Step(`^the GRACE_PERIOD expires$`, s.theGracePeriodExpires)
+	sc.Step(`^the provider is shut down$`, s.theProviderIsShutDown)
 
 	// THEN
 	sc.Step(`^initialization succeeds$`, s.initializationSucceeds)
@@ -211,6 +233,11 @@ func initializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^the provider has an SSE connection to "([^"]*)"$`, s.theProviderHasAnSSEConnectionTo)
 	sc.Step(`^the provider opens no SSE connection$`, s.theProviderOpensNoSSEConnection)
 	sc.Step(`^the active poll interval is the SSE_CONNECTED_POLL_INTERVAL$`, s.theActivePollIntervalIsTheSSEConnectedPollInterval)
+	sc.Step(`^the active poll interval is the SSE_DISCONNECTED_POLL_INTERVAL$`, s.theActivePollIntervalIsTheSSEDisconnectedPollInterval)
+	sc.Step(`^a (PROVIDER_[A-Z_]+) event is emitted$`, s.aProviderEventIsEmitted)
+	sc.Step(`^no (PROVIDER_[A-Z_]+) event is emitted$`, s.noProviderEventIsEmitted)
+	sc.Step(`^the provider closes the SSE connection$`, s.theProviderClosesTheSSEConnection)
+	sc.Step(`^a message after shutdown triggers no CDN request$`, s.aMessageAfterShutdownTriggersNoCDNRequest)
 	sc.Step(`^consecutive poll ticks are one poll interval apart$`, s.consecutivePollTicksAreOnePollIntervalApart)
 	sc.Step(`^the first poll tick is one poll interval after initialization completed$`, s.theFirstPollTickIsOnePollIntervalAfterInitializationCompleted)
 	sc.Step(`^a PROVIDER_CONFIGURATION_CHANGED event is emitted with changed flag "([^"]*)"$`, s.aConfigurationChangedEventIsEmittedWithChangedFlag)
@@ -238,12 +265,14 @@ func (s *scenario) aMockServerIsRunning() error {
 	if err != nil {
 		return err
 	}
-	s.connectedPollInterval = time.Duration(t.SSEConnectedPollIntervalMs) * time.Millisecond
+	s.sseConnectedPollInterval = time.Duration(t.SSEConnectedPollIntervalMs) * time.Millisecond
+	s.gracePeriod = time.Duration(t.GracePeriodMs) * time.Millisecond
 	s.options = []dynatrace.ProviderOption{
 		dynatrace.WithConfigOrigin(mock.origin),
 		dynatrace.WithMetricsOrigin(mock.origin),
 		dynatrace.WithMetricsFlushInterval(metricsFlushInterval),
-		dynatrace.WithSSEConnectedPollInterval(s.connectedPollInterval),
+		dynatrace.WithSSEConnectedPollInterval(s.sseConnectedPollInterval),
+		dynatrace.WithGracePeriod(s.gracePeriod),
 	}
 	return nil
 }
@@ -443,6 +472,44 @@ func (s *scenario) anSSERefetchIsTriggeredShortlyBeforeTheNextPollTick() error {
 	return nil
 }
 
+// the mock refuses new connections for the outage, so the stream must first be gone and then come back
+func (s *scenario) theSSEStreamDropsForSecondsAndReconnects(seconds int) error {
+	outage := float64(seconds)
+	if err := mock.dropSSE(&outage); err != nil {
+		return err
+	}
+	if err := waitFor(sseDrainTimeout, func() bool { return sseClients() == 0 }); err != nil {
+		return errors.New("the SSE stream did not drop")
+	}
+	if err := waitFor(sseReconnectTimeout, func() bool { return sseClients() >= 1 }); err != nil {
+		return fmt.Errorf("SSE did not reconnect after the %ds outage", seconds)
+	}
+	return nil
+}
+
+// the mock refuses new connections until it is reset
+func (s *scenario) theSSEStreamDropsAndStaysDown() error {
+	if err := mock.dropSSE(nil); err != nil {
+		return err
+	}
+	if err := waitFor(sseDrainTimeout, func() bool { return sseClients() == 0 }); err != nil {
+		return errors.New("the SSE stream did not drop")
+	}
+	return nil
+}
+
+func (s *scenario) theGracePeriodExpires() error {
+	if err := waitFor(s.gracePeriod+stateTimeout, func() bool { return s.client.State() == openfeature.ErrorState }); err != nil {
+		return fmt.Errorf("provider did not reach ERROR within the %s grace period, state %s", s.gracePeriod, s.client.State())
+	}
+	return nil
+}
+
+func (s *scenario) theProviderIsShutDown() error {
+	openfeature.Shutdown()
+	return nil
+}
+
 // requestOutOfBandFetch asks the provider's poller for a fetch outside its cadence. The poller is unexported and
 // this is a separate package, so it is read by reflection.
 func (s *scenario) requestOutOfBandFetch() error {
@@ -558,21 +625,96 @@ func (s *scenario) theProviderOpensNoSSEConnection() error {
 	return nil
 }
 
-// the connect fetch is the 2nd request and the next request is a poll tick; the gap between them is the active
-// interval, which would be the default one had polling not relaxed on connect
+// the cadence itself isn't observable black-box, so it is asserted by its consequence: with SSE connected no fetch
+// may arrive for longer than the disconnected cadence would allow
 func (s *scenario) theActivePollIntervalIsTheSSEConnectedPollInterval() error {
-	const connectFetch, nextTick = 1, 2
-	var reqs []recordedRequest
-	enough := func() bool {
-		r, err := mock.fetchCDNRequests()
-		reqs = r
-		return err == nil && len(r) > nextTick
+	const initAndCatchUpFetches = 2
+	if err := waitFor(stateTimeout, func() bool { return totalRequests() >= initAndCatchUpFetches }); err != nil {
+		return fmt.Errorf("expected the catch-up fetch after connecting, saw %d CDN request(s)", totalRequests())
 	}
-	if err := waitFor(s.connectedPollInterval+countTimeout, enough); err != nil {
-		return fmt.Errorf("expected a poll tick after the connect fetch, saw %d request(s)", len(reqs))
+	window := sseDisconnectedPollInterval + cadenceTolerance
+	before := totalRequests()
+	time.Sleep(window)
+	if after := totalRequests(); after != before {
+		return fmt.Errorf("provider kept fetching within %s (%d new request(s)), so polling did not relax to the %s interval",
+			window, after-before, s.sseConnectedPollInterval)
 	}
-	return assertCadenceNear(reqs[nextTick].ReceivedAtMs-reqs[connectFetch].ReceivedAtMs, s.connectedPollInterval,
-		"gap between the connect fetch and the next poll tick")
+	return nil
+}
+
+// a fetch must arrive within the disconnected cadence; with the stream still counted as connected the next tick
+// would be a whole SSE_CONNECTED_POLL_INTERVAL away
+func (s *scenario) theActivePollIntervalIsTheSSEDisconnectedPollInterval() error {
+	before := totalRequests()
+	if err := waitFor(sseDisconnectedPollInterval+cadenceTolerance, func() bool { return totalRequests() > before }); err != nil {
+		return fmt.Errorf("no CDN request within the %s disconnected poll interval", sseDisconnectedPollInterval)
+	}
+	// switching the cadence re-anchored it, so later tick boundaries run from the tick just observed
+	s.pollingStartedAtMs = nowMs()
+	return nil
+}
+
+func (s *scenario) aProviderEventIsEmitted(name string) error {
+	_, err := s.consumeEvent(openfeature.EventType(name))
+	return err
+}
+
+// whole scenario, not from the cursor: an event that was already consumed must still fail
+func (s *scenario) noProviderEventIsEmitted(name string) error {
+	unwanted := openfeature.EventType(name)
+	noneSeen := func() bool {
+		s.eventsMu.Lock()
+		defer s.eventsMu.Unlock()
+		return !slices.ContainsFunc(s.events, func(e recordedEvent) bool { return e.eventType == unwanted })
+	}
+	// hold it: an event the earlier steps caused may still be on its way to the client
+	if err := assertHoldsFor(countSettle, noneSeen); err != nil {
+		return fmt.Errorf("provider unexpectedly emitted %s", name)
+	}
+	return nil
+}
+
+// consumeEvent returns the next recorded event of the expected type and advances the cursor past it, so repeated
+// steps (READY at startup and READY again after recovery) consume distinct events.
+func (s *scenario) consumeEvent(expected openfeature.EventType) (openfeature.EventDetails, error) {
+	var found *openfeature.EventDetails
+	var seen []openfeature.EventType
+	next := func() bool {
+		s.eventsMu.Lock()
+		defer s.eventsMu.Unlock()
+		seen = seen[:0]
+		for i := s.eventCursor; i < len(s.events); i++ {
+			if s.events[i].eventType == expected {
+				s.eventCursor = i + 1
+				found = &s.events[i].details
+				return true
+			}
+			seen = append(seen, s.events[i].eventType)
+		}
+		return false
+	}
+	if err := waitFor(eventTimeout, next); err != nil {
+		return openfeature.EventDetails{}, fmt.Errorf("no %s event emitted within %s; saw %v", expected, eventTimeout, seen)
+	}
+	return *found, nil
+}
+
+func (s *scenario) theProviderClosesTheSSEConnection() error {
+	if err := waitFor(sseDrainTimeout, func() bool { return sseClients() == 0 }); err != nil {
+		return fmt.Errorf("provider did not close the SSE connection: %d client(s) still connected", sseClients())
+	}
+	return nil
+}
+
+func (s *scenario) aMessageAfterShutdownTriggersNoCDNRequest() error {
+	before := totalRequests()
+	if err := mock.emitSSE(`{"type":"refetchConfig","lastModified":1704153600}`); err != nil {
+		return err
+	}
+	if err := assertHoldsFor(stableWindow, func() bool { return totalRequests() == before }); err != nil {
+		return errors.New("a shut-down provider still fetched on an SSE message")
+	}
+	return nil
 }
 
 // the cadence is anchored to when each fetch was issued, not when it finished
@@ -623,18 +765,12 @@ func (s *scenario) theFirstPollTickIsOnePollIntervalAfterInitializationCompleted
 }
 
 func (s *scenario) aConfigurationChangedEventIsEmittedWithChangedFlag(flag string) error {
-	changed := func() bool {
-		s.changesMu.Lock()
-		defer s.changesMu.Unlock()
-		for _, flags := range s.configChanges {
-			if slices.Contains(flags, flag) {
-				return true
-			}
-		}
-		return false
+	details, err := s.consumeEvent(openfeature.ProviderConfigChange)
+	if err != nil {
+		return err
 	}
-	if err := waitFor(stateTimeout, changed); err != nil {
-		return fmt.Errorf("no PROVIDER_CONFIGURATION_CHANGED event named flag %s", flag)
+	if !slices.Contains(details.FlagChanges, flag) {
+		return fmt.Errorf("PROVIDER_CONFIGURATION_CHANGED changed flags %v do not include %s", details.FlagChanges, flag)
 	}
 	return nil
 }
@@ -801,6 +937,9 @@ func loadTimings() (timings, error) {
 	}
 	if t.SSEConnectedPollIntervalMs <= 0 {
 		return timings{}, errors.New("harness timings carry no SSE_CONNECTED_POLL_INTERVAL_MS")
+	}
+	if t.GracePeriodMs <= 0 {
+		return timings{}, errors.New("harness timings carry no GRACE_PERIOD_MS")
 	}
 	return t, nil
 }
