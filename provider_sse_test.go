@@ -304,7 +304,7 @@ func TestProvider_SSE_PollingRelaxesWhileConnectedAndSuccessfulFetch(t *testing.
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
 	initProvider(t, env.provider(t,
 		withPollInterval(50*time.Millisecond),
-		WithSSEConnectedPollInterval(time.Hour),
+		withSSEConnectedPollInterval(time.Hour),
 	))
 	require.Eventually(t, func() bool { return env.clients.Load() == 1 }, sseTestWait, sseTestStep)
 	time.Sleep(300 * time.Millisecond) // lets the catch-up and any tick before the switch settle
@@ -320,7 +320,7 @@ func TestProvider_SSE_ConnectedIntervalSetsTheCadence(t *testing.T) {
 	// the disconnected interval would never tick; only the connected one can produce these requests
 	initProvider(t, env.provider(t,
 		withPollInterval(time.Hour),
-		WithSSEConnectedPollInterval(100*time.Millisecond),
+		withSSEConnectedPollInterval(100*time.Millisecond),
 	))
 
 	require.Eventually(t, func() bool { return env.configRequests.Load() >= 5 }, sseTestWait, sseTestStep)
@@ -330,7 +330,7 @@ func TestProvider_SSE_UnreachableStreamKeepsTheDisconnectedCadence(t *testing.T)
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"http://127.0.0.1:1/sse"}]`))
 	initProvider(t, env.provider(t,
 		withPollInterval(50*time.Millisecond),
-		WithSSEConnectedPollInterval(time.Hour),
+		withSSEConnectedPollInterval(time.Hour),
 	))
 
 	require.Eventually(t, func() bool { return env.configRequests.Load() >= 5 }, sseTestWait, sseTestStep,
@@ -355,7 +355,7 @@ const (
 // runs at the slow, connected cadence.
 func relaxedProvider(t *testing.T, env *sseEnv) {
 	t.Helper()
-	initProvider(t, env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(cadenceSlow)))
+	initProvider(t, env.provider(t, withPollInterval(cadenceFast), withSSEConnectedPollInterval(cadenceSlow)))
 	require.Eventually(t, func() bool { return env.clients.Load() == 1 }, sseTestWait, sseTestStep)
 	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) <= 3 }, sseTestWait, sseTestStep,
 		"polling must relax once the stream is connected and the catch-up fetch succeeded")
@@ -391,7 +391,7 @@ func TestProvider_SSE_UnapplicableConfigWhileConnectedRestoresTheShortCadence(t 
 
 func TestProvider_SSE_ConnectingAloneDoesNotRelaxPolling(t *testing.T) {
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
-	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(time.Hour))
+	p := env.provider(t, withPollInterval(cadenceFast), withSSEConnectedPollInterval(time.Hour))
 	initProvider(t, p)
 	// every fetch after init fails, including the catch-up the connection triggers
 	env.rejectConfig.Store(true)
@@ -455,7 +455,7 @@ func drainedEvents(p *DynatraceProvider) []openfeature.EventType {
 
 func TestProvider_SSE_DropSwitchesToTheShortCadenceAndStaysReady(t *testing.T) {
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
-	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(time.Hour))
+	p := env.provider(t, withPollInterval(cadenceFast), withSSEConnectedPollInterval(time.Hour))
 	initProvider(t, p)
 	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) == 0 }, sseTestWait, sseTestStep,
 		"polling relaxes once connected")
@@ -472,7 +472,7 @@ func TestProvider_SSE_DropSwitchesToTheShortCadenceAndStaysReady(t *testing.T) {
 
 func TestProvider_SSE_ReconnectCatchesUpAndRelaxesAgain(t *testing.T) {
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
-	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(time.Hour))
+	p := env.provider(t, withPollInterval(cadenceFast), withSSEConnectedPollInterval(time.Hour))
 	initProvider(t, p)
 	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) == 0 }, sseTestWait, sseTestStep)
 	env.refuseStream.Store(true)
@@ -490,7 +490,7 @@ func TestProvider_SSE_ReconnectCatchesUpAndRelaxesAgain(t *testing.T) {
 func TestProvider_SSE_EveryReconnectTriggersACatchUpFetch(t *testing.T) {
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
 	// neither cadence ticks, so every request after init is a catch-up
-	initProvider(t, env.provider(t, withPollInterval(time.Hour), WithSSEConnectedPollInterval(time.Hour)))
+	initProvider(t, env.provider(t, withPollInterval(time.Hour), withSSEConnectedPollInterval(time.Hour)))
 	require.Eventually(t, func() bool { return env.configRequests.Load() == 2 }, sseTestWait, sseTestStep)
 
 	for want := int32(3); want <= 4; want++ {
@@ -517,7 +517,7 @@ func TestProvider_SSE_RotatedURLReopensTheStreamThere(t *testing.T) {
 
 func TestProvider_SSE_WithdrawnStreamIsClosedAndPollingSpeedsUp(t *testing.T) {
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
-	p := env.provider(t, withPollInterval(cadenceFast), WithSSEConnectedPollInterval(cadenceSlow))
+	p := env.provider(t, withPollInterval(cadenceFast), withSSEConnectedPollInterval(cadenceSlow))
 	initProvider(t, p)
 	require.Eventually(t, func() bool { return env.configRequestsDuring(cadenceWindow) <= 3 }, sseTestWait, sseTestStep)
 	withdrawn := configWithEventStreams(`[]`)(env.URL)
@@ -549,7 +549,7 @@ func TestProvider_SSE_CallbacksOfAReplacedStreamAreIgnored(t *testing.T) {
 
 func TestProvider_SSE_FailingFetchesWhileConnectedGoStaleThenErrorAfterTheGracePeriod(t *testing.T) {
 	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
-	p := env.provider(t, withPollInterval(time.Hour), WithGracePeriod(200*time.Millisecond))
+	p := env.provider(t, withPollInterval(time.Hour), withGracePeriod(200*time.Millisecond))
 	initProvider(t, p)
 	require.Eventually(t, func() bool { return env.clients.Load() == 1 && env.configRequests.Load() == 2 },
 		sseTestWait, sseTestStep)
@@ -574,7 +574,23 @@ func TestNewProvider_GracePeriodDefaultsToOneMinute(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, time.Minute, p.gracePeriod)
 
-	p, err = NewProvider(validSDKKey, WithGracePeriod(5*time.Second))
+	p, err = NewProvider(validSDKKey, withGracePeriod(5*time.Second))
 	require.NoError(t, err)
 	assert.Equal(t, 5*time.Second, p.gracePeriod)
+}
+
+func TestSpecTimingsOption_SetsOnlyTheGivenTimings(t *testing.T) {
+	opt, ok := internal.SpecTimingsOption(internal.SpecTimings{SSEConnectedPollInterval: 30 * time.Second}).(ProviderOption)
+	require.True(t, ok)
+	p, err := NewProvider(validSDKKey, opt)
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Second, p.sseConnectedPollInterval)
+	assert.Equal(t, time.Minute, p.gracePeriod, "a zero grace period keeps the default")
+
+	opt, ok = internal.SpecTimingsOption(internal.SpecTimings{GracePeriod: 20 * time.Second}).(ProviderOption)
+	require.True(t, ok)
+	p, err = NewProvider(validSDKKey, opt)
+	require.NoError(t, err)
+	assert.Equal(t, 20*time.Second, p.gracePeriod)
+	assert.Equal(t, 10*time.Minute, p.sseConnectedPollInterval, "a zero connected interval keeps the default")
 }

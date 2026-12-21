@@ -129,18 +129,31 @@ func withSSERetry(initial, maxDelay time.Duration) ProviderOption {
 	}
 }
 
-// WithSSEConnectedPollInterval overrides the poll cadence used while the SSE stream is connected and the latest
-// fetch succeeded (default 10 minutes). Not meant for production: the cadence is fixed by spec and the option exists so labs and test suites
-// can observe it without waiting minutes.
-func WithSSEConnectedPollInterval(d time.Duration) ProviderOption {
+// withSSEConnectedPollInterval overrides the poll cadence used while the SSE stream is connected and the latest
+// fetch succeeded (default 10 minutes). Not user-configurable per spec; exposed for testing.
+func withSSEConnectedPollInterval(d time.Duration) ProviderOption {
 	return func(p *DynatraceProvider) { p.sseConnectedPollInterval = d }
 }
 
-// WithGracePeriod overrides how long the provider stays STALE after a failed fetch before it goes to ERROR
-// (default 1 minute). Not meant for production: the period is fixed by spec and the option exists so labs and
-// test suites can observe it without waiting minutes.
-func WithGracePeriod(d time.Duration) ProviderOption {
+// withGracePeriod overrides how long the provider stays STALE after a failed fetch before it goes to ERROR
+// (default 1 minute). Not user-configurable per spec; exposed for testing.
+func withGracePeriod(d time.Duration) ProviderOption {
 	return func(p *DynatraceProvider) { p.gracePeriod = d }
+}
+
+// the e2e suite is a separate package, so it cannot use the unexported options above; it reaches them through
+// internal, which code outside this repository cannot import
+func init() {
+	internal.SpecTimingsOption = func(t internal.SpecTimings) any {
+		return ProviderOption(func(p *DynatraceProvider) {
+			if t.GracePeriod > 0 {
+				withGracePeriod(t.GracePeriod)(p)
+			}
+			if t.SSEConnectedPollInterval > 0 {
+				withSSEConnectedPollInterval(t.SSEConnectedPollInterval)(p)
+			}
+		})
+	}
 }
 
 // WithEvaluator injects a custom flagd-core evaluator. Exposed for testing.

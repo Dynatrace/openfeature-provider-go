@@ -271,8 +271,7 @@ func (s *scenario) aMockServerIsRunning() error {
 		dynatrace.WithConfigOrigin(mock.origin),
 		dynatrace.WithMetricsOrigin(mock.origin),
 		dynatrace.WithMetricsFlushInterval(metricsFlushInterval),
-		dynatrace.WithSSEConnectedPollInterval(s.sseConnectedPollInterval),
-		dynatrace.WithGracePeriod(s.gracePeriod),
+		specTimings(internal.SpecTimings{GracePeriod: s.gracePeriod, SSEConnectedPollInterval: s.sseConnectedPollInterval}),
 	}
 	return nil
 }
@@ -508,6 +507,16 @@ func (s *scenario) theGracePeriodExpires() error {
 func (s *scenario) theProviderIsShutDown() error {
 	openfeature.Shutdown()
 	return nil
+}
+
+// specTimings shortens timings the spec fixes to the harness's. They are not part of the provider's API, so they
+// are set through the hook in internal.
+func specTimings(t internal.SpecTimings) dynatrace.ProviderOption {
+	opt, ok := internal.SpecTimingsOption(t).(dynatrace.ProviderOption)
+	if !ok {
+		panic("internal.SpecTimingsOption did not return a dynatrace.ProviderOption")
+	}
+	return opt
 }
 
 // requestOutOfBandFetch asks the provider's poller for a fetch outside its cadence. The poller is unexported and
