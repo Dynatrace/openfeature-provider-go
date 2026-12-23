@@ -40,11 +40,17 @@ type sseEnv struct {
 	rejectConfig atomic.Bool
 	// invalidConfig makes the CDN answer 200 with a body that cannot be applied, while true
 	invalidConfig atomic.Bool
+	// nextConfig, once set, is served instead of configBody, with its own ETag
+	nextConfig atomic.Pointer[string]
+	// ifNoneMatch is the If-None-Match header of the latest config request
+	ifNoneMatch atomic.Value
+	// messages are sent to the connected stream as data lines
+	messages chan string
 }
 
 func newSSEEnv(t *testing.T, configBody func(origin string) string) *sseEnv {
 	t.Helper()
-	env := &sseEnv{configBody: configBody}
+	env := &sseEnv{configBody: configBody, messages: make(chan string, 8)}
 	env.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/sse" {
 			env.clients.Add(1)
@@ -53,9 +59,17 @@ func newSSEEnv(t *testing.T, configBody func(origin string) string) *sseEnv {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-			return
+			for {
+				select {
+				case data := <-env.messages:
+					fmt.Fprintf(w, "data: %s\n\n", data)
+					w.(http.Flusher).Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
 		}
+		env.ifNoneMatch.Store(r.Header.Get("If-None-Match"))
 		env.configRequests.Add(1)
 		if env.failConfig.Load() {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -67,6 +81,11 @@ func newSSEEnv(t *testing.T, configBody func(origin string) string) *sseEnv {
 		}
 		if env.invalidConfig.Load() {
 			fmt.Fprint(w, `{"flags": "not a flag set"}`)
+			return
+		}
+		if next := env.nextConfig.Load(); next != nil {
+			w.Header().Set("ETag", `"next-etag"`)
+			fmt.Fprint(w, *next)
 			return
 		}
 		w.Header().Set("ETag", `"test-etag"`)
@@ -334,4 +353,43 @@ func TestProvider_SSE_ConnectingAloneDoesNotRelaxPolling(t *testing.T) {
 
 	assert.GreaterOrEqual(t, env.configRequestsDuring(cadenceWindow), int32(8),
 		"a connected stream must not relax polling while fetches fail")
+}
+
+// connectedProvider initializes a provider that never polls, and waits for its stream and catch-up fetch, so
+// every later config request comes from a message.
+func connectedProvider(t *testing.T, env *sseEnv) *DynatraceProvider {
+	t.Helper()
+	p := env.provider(t, withPollInterval(time.Hour))
+	initProvider(t, p)
+	require.Eventually(t, func() bool { return env.clients.Load() == 1 && env.configRequests.Load() == 2 },
+		sseTestWait, sseTestStep, "stream connected and catch-up fetched")
+	return p
+}
+
+func TestProvider_SSE_RefetchConfigMessageFetchesConditionallyAndApplies(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	p := connectedProvider(t, env)
+	require.True(t, p.BooleanEvaluation(context.Background(), "my-bool", false, nil).Value)
+	next := `{"flags": {"my-bool": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off"}}}`
+	env.nextConfig.Store(&next)
+
+	env.messages <- `{"type":"refetchConfig","lastModified":1704153600}`
+
+	require.Eventually(t, func() bool { return env.configRequests.Load() == 3 }, sseTestWait, sseTestStep)
+	assert.Equal(t, `"test-etag"`, env.ifNoneMatch.Load(), "the re-fetch is conditional")
+	assert.Eventually(t, func() bool {
+		return !p.BooleanEvaluation(context.Background(), "my-bool", true, nil).Value
+	}, sseTestWait, sseTestStep, "the re-fetched config is applied")
+}
+
+func TestProvider_SSE_OtherMessagesFetchNothing(t *testing.T) {
+	env := newSSEEnv(t, configWithEventStreams(`[{"type":"sse","url":"{origin}/sse"}]`))
+	connectedProvider(t, env)
+
+	env.messages <- `{"type":"unknownType"}`
+	env.messages <- `not-json`
+	env.messages <- `{"lastModified":1704153600}`
+
+	assert.Never(t, func() bool { return env.configRequests.Load() > 2 }, 300*time.Millisecond, sseTestStep,
+		"only refetchConfig messages trigger a fetch")
 }

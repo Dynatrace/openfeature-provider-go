@@ -136,15 +136,29 @@ func (m *mockServer) sseClientCount() (int, error) {
 	return parsed.Clients, nil
 }
 
+// emitSSE pushes payload, sent as written, as the data of one SSE event to every connected subscriber.
+func (m *mockServer) emitSSE(payload string) error {
+	_, err := m.sendRawControlRequest(http.MethodPost, "/__control__/sse/emit", []byte(payload))
+	return err
+}
+
 // sendControlRequest calls the mock's control API, JSON-encoding body when non-nil, and returns the response body.
 func (m *mockServer) sendControlRequest(method, path string, body any) ([]byte, error) {
+	if body == nil {
+		return m.sendRawControlRequest(method, path, nil)
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	return m.sendRawControlRequest(method, path, encoded)
+}
+
+// sendRawControlRequest calls the mock's control API with body as written, and returns the response body.
+func (m *mockServer) sendRawControlRequest(method, path string, body []byte) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return nil, err
-		}
-		reader = bytes.NewReader(encoded)
+		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequest(method, m.origin+path, reader)
 	if err != nil {

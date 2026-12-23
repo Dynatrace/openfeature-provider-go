@@ -78,8 +78,8 @@ func NewCDNFetcher(cdnURL string, client *http.Client) *CDNFetcher {
 }
 
 // Fetch performs a conditional GET with retry, waiting for the single-flight slot when another
-// fetch holds it. Used for the initial fetch, which cannot contend with a poll tick because the
-// polling timer starts only after it returns (providers.md 3.1). Respects ctx cancellation.
+// fetch holds it. Used for the initial fetch, which cannot contend with polling because the
+// poller starts only after it returns (providers.md 3.1). Respects ctx cancellation.
 func (f *CDNFetcher) Fetch(ctx context.Context) (FetchResult, error) {
 	select {
 	case f.sem <- struct{}{}:
@@ -90,7 +90,7 @@ func (f *CDNFetcher) Fetch(ctx context.Context) (FetchResult, error) {
 	return f.fetchHoldingSlot(ctx)
 }
 
-// TryFetch is the non-blocking variant used by the poll ticker. When another fetch holds the
+// TryFetch is the non-blocking variant used by the poller. When another fetch holds the
 // single-flight slot it returns ErrFetchInFlight immediately instead of queueing behind it and
 // issuing a redundant second request once the slot frees (providers.md 2.1.1).
 func (f *CDNFetcher) TryFetch(ctx context.Context) (FetchResult, error) {
@@ -115,6 +115,14 @@ func (f *CDNFetcher) Commit(etag, lastModified string) {
 		f.headerLastModified = lastModified
 		f.storedLastModifiedAt = t
 	}
+}
+
+// IsNewerThanCommitted reports whether a config announced at epochSec is newer than the committed one. Without
+// a committed Last-Modified every announcement counts as newer.
+func (f *CDNFetcher) IsNewerThanCommitted(epochSec int64) bool {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	return f.storedLastModifiedAt.IsZero() || epochSec > f.storedLastModifiedAt.Unix()
 }
 
 // fetchHoldingSlot runs a fetch; callers must already hold the single-flight slot.

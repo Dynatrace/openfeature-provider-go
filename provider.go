@@ -302,7 +302,8 @@ func (p *DynatraceProvider) ensureSSEStarted(body string) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := internal.RunSSE(ctx, sseURL, internal.SSEOptions{Client: p.sseHTTPClient()}, p.onSSEConnected)
+	done := internal.RunSSE(ctx, sseURL, internal.SSEOptions{Client: p.sseHTTPClient()}, p.onSSEConnected,
+		p.onSSEMessage)
 	p.sseStop = func() {
 		cancel()
 		<-done
@@ -310,12 +311,23 @@ func (p *DynatraceProvider) ensureSSEStarted(body string) {
 	slog.Info("opening sse stream", "url", internal.MaskURL(sseURL))
 }
 
+// onSSEMessage fetches on a refetchConfig message; the message itself carries no flags.
+func (p *DynatraceProvider) onSSEMessage(msg internal.SSEMessage) {
+	if msg.Type != internal.SSETypeRefetchConfig {
+		slog.Debug("ignoring sse message", "type", msg.Type)
+		return
+	}
+	slog.Debug("sse refetchConfig received; triggering cdn re-fetch", "last_modified", msg.LastModified,
+		"known", msg.HasLastModified)
+	p.poller.RequestOutOfBandFetch(msg.LastModified, msg.HasLastModified)
+}
+
 // onSSEConnected runs when the stream is established: a change may have been announced before it was, so it
 // fetches once now. The cadence is not changed here; the state loop relaxes it once that fetch succeeds.
 func (p *DynatraceProvider) onSSEConnected() {
 	slog.Info("sse connected; fetching to catch up")
 	p.sseConnected.Store(true)
-	p.poller.Trigger()
+	p.poller.RequestOutOfBandFetch(0, false)
 }
 
 // sseHTTPClient returns the injected HTTP client without its timeout, which would cut the long-lived stream.
@@ -338,8 +350,8 @@ func (p *DynatraceProvider) startBackgroundLoops() {
 
 	pollCtx, pollCancel := context.WithCancel(context.Background())
 	p.pollCancel = pollCancel
-	// ticks use TryFetch: a tick contending with an in-flight fetch is skipped, not queued (providers.md 2.1.1)
-	p.poller = internal.NewPoller(p.fetcher.TryFetch, p.fetcher.Fetch, p.successChan, p.failureChan, p.pollInterval)
+	p.poller = internal.NewPoller(p.fetcher.TryFetch, p.fetcher.IsNewerThanCommitted, p.successChan, p.failureChan,
+		p.pollInterval)
 	p.pollDoneChan = p.poller.Start(pollCtx)
 
 	metricsCtx, metricsCancel := context.WithCancel(context.Background())
@@ -570,11 +582,11 @@ func (p *DynatraceProvider) stateLoop() {
 	fail := func(reason string) {
 		setPollInterval(false)
 		if prev := p.getState(); prev != openfeature.ReadyState {
-			slog.Warn("poll failed", "state", prev, "reason", reason)
+			slog.Warn("fetch failed", "state", prev, "reason", reason)
 			return
 		}
 		p.setState(openfeature.StaleState)
-		slog.Warn("poll failed; transitioning to STALE", "reason", reason)
+		slog.Warn("fetch failed; transitioning to STALE", "reason", reason)
 		p.emit(openfeature.ProviderStale, openfeature.ProviderEventDetails{Message: reason})
 		stopGrace()
 		grace = time.NewTimer(p.gracePeriod)
