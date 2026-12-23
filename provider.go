@@ -61,9 +61,6 @@ type DynatraceProvider struct {
 	// sseConnectedPollInterval is the poll cadence while the SSE stream is connected and the last fetch
 	// succeeded; pollInterval applies otherwise
 	sseConnectedPollInterval time.Duration
-	cadenceMu                sync.Mutex
-	sseConnected             bool
-	currentInterval          time.Duration
 
 	state             atomic.Pointer[openfeature.State]
 	successChan       chan internal.FetchResult
@@ -72,8 +69,10 @@ type DynatraceProvider struct {
 	pollCancel        context.CancelFunc
 	pollDoneChan      <-chan struct{}
 	sseDisabled       bool
-	sseMu             sync.Mutex
+	sseMu             sync.Mutex // guards the stream fields and the poll cadence they select
 	sse               *sseStream
+	sseConnected      bool
+	currentInterval   time.Duration
 	sseRetry          internal.SSEOptions
 	sseStopped        bool
 	sseUnusableLogged bool
@@ -350,7 +349,7 @@ func (p *DynatraceProvider) swapSSE(body string) *sseStream {
 		p.sse = p.openSSE(sseURL)
 	}
 	if old != nil {
-		p.setSSEConnected(false)
+		p.setSSEConnectedLocked(false)
 	}
 	return old
 }
@@ -401,7 +400,7 @@ func (p *DynatraceProvider) onSSEConnected(s *sseStream) {
 		return
 	}
 	slog.Info("sse connected; fetching to catch up")
-	p.setSSEConnected(true)
+	p.setSSEConnectedLocked(true)
 	p.poller.RequestOutOfBandFetch(0, false)
 }
 
@@ -412,16 +411,15 @@ func (p *DynatraceProvider) onSSEDisconnected(s *sseStream) {
 	if !p.lockIfCurrent(s) {
 		return
 	}
-	if p.setSSEConnected(false) {
+	if p.setSSEConnectedLocked(false) {
 		slog.Warn("sse disconnected; polling at the fast cadence until it reconnects", "interval", p.pollInterval)
 	}
 }
 
-// setSSEConnected records whether the stream is connected and reports whether that changed. Losing the
+// setSSEConnectedLocked records whether the stream is connected and reports whether that changed. Losing the
 // stream switches to the fast cadence at once; a new connection waits for a successful fetch to relax it.
-func (p *DynatraceProvider) setSSEConnected(connected bool) bool {
-	p.cadenceMu.Lock()
-	defer p.cadenceMu.Unlock()
+// Callers must hold sseMu.
+func (p *DynatraceProvider) setSSEConnectedLocked(connected bool) bool {
 	if p.sseConnected == connected {
 		return false
 	}
@@ -434,8 +432,8 @@ func (p *DynatraceProvider) setSSEConnected(connected bool) bool {
 
 // onFetchOutcome picks the cadence after a fetch: relaxed only if it succeeded while SSE is connected.
 func (p *DynatraceProvider) onFetchOutcome(ok bool) {
-	p.cadenceMu.Lock()
-	defer p.cadenceMu.Unlock()
+	p.sseMu.Lock()
+	defer p.sseMu.Unlock()
 	want := p.pollInterval
 	if ok && p.sseConnected {
 		want = p.sseConnectedPollInterval
@@ -443,6 +441,7 @@ func (p *DynatraceProvider) onFetchOutcome(ok bool) {
 	p.setPollIntervalLocked(want)
 }
 
+// setPollIntervalLocked switches the poller to want unless it already runs at it. Callers must hold sseMu.
 func (p *DynatraceProvider) setPollIntervalLocked(want time.Duration) {
 	if want == p.currentInterval {
 		return
