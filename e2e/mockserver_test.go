@@ -142,6 +142,15 @@ func (m *mockServer) emitSSE(payload string) error {
 	return err
 }
 
+// dropSSE disconnects every SSE subscriber and refuses new connections for outageSeconds, or until the next
+// reset when outageSeconds is nil.
+func (m *mockServer) dropSSE(outageSeconds *float64) error {
+	_, err := m.sendControlRequest(http.MethodPost, "/__control__/sse/disconnect", map[string]any{
+		"reconnectSeconds": outageSeconds,
+	})
+	return err
+}
+
 // sendControlRequest calls the mock's control API, JSON-encoding body when non-nil, and returns the response body.
 func (m *mockServer) sendControlRequest(method, path string, body any) ([]byte, error) {
 	if body == nil {

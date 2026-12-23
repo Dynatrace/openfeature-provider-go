@@ -24,9 +24,10 @@ func ParseSSEMessage(data string) (SSEMessage, bool) {
 	if !ok {
 		return SSEMessage{}, false
 	}
-	var envelope string
-	if raw, found := fields["data"]; found && json.Unmarshal(raw, &envelope) == nil {
-		if fields, ok = decodeObject([]byte(envelope)); !ok {
+	// a pointer, because null decodes into a string without error and is not an envelope
+	var envelope *string
+	if raw, found := fields["data"]; found && json.Unmarshal(raw, &envelope) == nil && envelope != nil {
+		if fields, ok = decodeObject([]byte(*envelope)); !ok {
 			return SSEMessage{}, false
 		}
 	}

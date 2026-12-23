@@ -79,15 +79,71 @@ func newStreamServer(t *testing.T, failFirst int32) *streamServer {
 	return s
 }
 
+// droppableServer serves open event streams that dropAll ends; while refuse is set it answers 503.
+type droppableServer struct {
+	*httptest.Server
+	requests atomic.Int32
+	refuse   atomic.Bool
+	// sendEvent writes one event per connection; the library counts the stream healthy only once one arrives
+	sendEvent atomic.Bool
+	mu        sync.Mutex
+	drop      chan struct{}
+}
+
+func newDroppableServer(t *testing.T) *droppableServer {
+	t.Helper()
+	s := &droppableServer{drop: make(chan struct{})}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requests.Add(1)
+		if s.refuse.Load() {
+			http.Error(w, "stream unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		s.mu.Lock()
+		drop := s.drop
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if s.sendEvent.Load() {
+			_, _ = fmt.Fprint(w, "data: {}\n\n")
+		}
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-drop:
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// dropAll ends every open stream.
+func (s *droppableServer) dropAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(s.drop)
+	s.drop = make(chan struct{})
+}
+
 // runSSE starts RunSSE and stops it on cleanup; connected receives one value per onConnected call.
 // onMessage may be nil.
 func runSSE(
 	t *testing.T, rawURL string, opts SSEOptions, onMessage func(SSEMessage),
 ) (connected <-chan struct{}, stop func()) {
 	t.Helper()
-	ch := make(chan struct{}, 8)
+	connected, _, stop = runSSELifecycle(t, rawURL, opts, onMessage)
+	return connected, stop
+}
+
+// runSSELifecycle is runSSE that also reports each onDisconnected call.
+func runSSELifecycle(
+	t *testing.T, rawURL string, opts SSEOptions, onMessage func(SSEMessage),
+) (connected, disconnected <-chan struct{}, stop func()) {
+	t.Helper()
+	ch := make(chan struct{}, 64)
+	dch := make(chan struct{}, 64)
 	ctx, cancel := context.WithCancel(context.Background())
-	done := RunSSE(ctx, rawURL, opts, func() { ch <- struct{}{} }, onMessage)
+	done := RunSSE(ctx, rawURL, opts, func() { ch <- struct{}{} }, func() { dch <- struct{}{} }, onMessage)
 	var once sync.Once
 	stop = func() {
 		once.Do(func() {
@@ -100,7 +156,109 @@ func runSSE(
 		})
 	}
 	t.Cleanup(stop)
-	return ch, stop
+	return ch, dch, stop
+}
+
+// await fails the test unless ch delivers within sseTestTimeout.
+func await(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(sseTestTimeout):
+		t.Fatal(what)
+	}
+}
+
+func TestRunSSE_DropIsReportedAndReconnected(t *testing.T) {
+	srv := newDroppableServer(t)
+	connected, disconnected, _ := runSSELifecycle(t, srv.URL, fastRetry, nil)
+	await(t, connected, "not connected")
+
+	srv.dropAll()
+
+	await(t, disconnected, "the drop was not reported")
+	await(t, connected, "not reconnected")
+	assert.Equal(t, int32(2), srv.requests.Load())
+	assert.Empty(t, disconnected, "one drop, one disconnect")
+}
+
+func TestRunSSE_RefusedReconnectsAreRetriedWithoutFurtherDisconnects(t *testing.T) {
+	srv := newDroppableServer(t)
+	connected, disconnected, _ := runSSELifecycle(t, srv.URL, fastRetry, nil)
+	await(t, connected, "not connected")
+
+	srv.refuse.Store(true)
+	srv.dropAll()
+	await(t, disconnected, "the drop was not reported")
+	require.Eventually(t, func() bool { return srv.requests.Load() >= 4 }, sseTestTimeout, 5*time.Millisecond,
+		"refused reconnects are retried")
+	srv.refuse.Store(false)
+
+	await(t, connected, "not reconnected once the stream was available again")
+	assert.Empty(t, disconnected, "a refused reconnect is not another disconnect")
+}
+
+func TestRunSSE_UnreachableStreamReportsNeitherConnectNorDisconnect(t *testing.T) {
+	connected, disconnected, _ := runSSELifecycle(t, "http://127.0.0.1:1/sse", fastRetry, nil)
+
+	assert.Never(t, func() bool { return len(connected) > 0 || len(disconnected) > 0 }, 100*time.Millisecond,
+		5*time.Millisecond)
+}
+
+func TestRunSSE_StopIsNotADisconnect(t *testing.T) {
+	srv := newDroppableServer(t)
+	connected, disconnected, stop := runSSELifecycle(t, srv.URL, fastRetry, nil)
+	await(t, connected, "not connected")
+
+	stop()
+
+	assert.Empty(t, disconnected)
+}
+
+func TestRunSSE_StopDuringReconnectBackoffIsPrompt(t *testing.T) {
+	srv := newDroppableServer(t)
+	// the reconnect waits far longer than the test: cancel must interrupt it
+	connected, disconnected, stop := runSSELifecycle(t, srv.URL, SSEOptions{InitialRetry: time.Hour, MaxRetry: time.Hour}, nil)
+	await(t, connected, "not connected")
+	srv.dropAll()
+	await(t, disconnected, "the drop was not reported")
+
+	start := time.Now()
+	stop()
+
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Equal(t, int32(1), srv.requests.Load(), "no reconnect after stop")
+}
+
+func TestRunSSE_BackoffStartsOverOnlyAfterAHealthyStream(t *testing.T) {
+	const drops = 8
+	// with the backoff carried over, the last reconnect waits at least 20ms * 2^7 / 2 = 1.28s
+	opts := SSEOptions{InitialRetry: 20 * time.Millisecond, MaxRetry: time.Hour}
+	reconnectsQuickly := func(t *testing.T, resetAfter time.Duration) bool {
+		srv := newDroppableServer(t)
+		srv.sendEvent.Store(true)
+		opts := opts
+		opts.BackoffResetAfter = resetAfter
+		connected, _, _ := runSSELifecycle(t, srv.URL, opts, nil)
+		await(t, connected, "not connected")
+		start := time.Now()
+		for range drops {
+			srv.dropAll()
+			select {
+			case <-connected:
+			case <-time.After(2 * time.Second):
+				return false
+			}
+		}
+		return time.Since(start) < time.Second
+	}
+
+	t.Run("a stream healthy for long enough resets it", func(t *testing.T) {
+		assert.True(t, reconnectsQuickly(t, time.Nanosecond))
+	})
+	t.Run("quick drops keep doubling it", func(t *testing.T) {
+		assert.False(t, reconnectsQuickly(t, time.Hour))
+	})
 }
 
 func TestRunSSE_ConnectsAndCallsOnConnectedOnce(t *testing.T) {
@@ -222,9 +380,24 @@ func TestRunSSE_NoCredentialsInLogs(t *testing.T) {
 		stop()
 	})
 	t.Run("connection refused", func(t *testing.T) {
+		// the first subtest already logged failures, so wait for one more than it left
+		failures := func() int { return strings.Count(logs.String(), "sse: connection failed") }
+		before := failures()
 		_, stop := runSSE(t, "http://user:"+sseSecret+"@127.0.0.1:1/sse?key="+sseSecret, fastRetry, nil)
-		require.Eventually(t, func() bool { return strings.Contains(logs.String(), "sse: connection failed") },
-			sseTestTimeout, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
+		stop()
+	})
+	t.Run("unparseable redirect", func(t *testing.T) {
+		// net/http quotes an unparseable Location verbatim in its error
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://sse.example.test/%zz?key="+sseSecret)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		failures := func() int { return strings.Count(logs.String(), "sse: connection failed") }
+		before := failures()
+		_, stop := runSSE(t, srv.URL+"/sse", fastRetry, nil)
+		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
 		stop()
 	})
 

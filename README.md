@@ -80,6 +80,7 @@ provider, err := dynatrace.NewProvider(
 | `DT_FM_SDK_KEY` | `sdkKey` argument (pass `""` to use the env var) |
 | `DT_FM_CONFIG_ORIGIN` | `WithConfigOrigin` |
 | `DT_FM_METRICS_ORIGIN` | `WithMetricsOrigin` |
+| `DT_FM_SSE_DISABLED` | `WithSSEDisabled` (`true` / `false`, case-insensitive) |
 
 > **Note:** if `WithConfigOrigin` is set, carefully consider whether `WithMetricsOrigin` should be set too; an SDK proxy or custom host typically serves both.
 
@@ -94,7 +95,8 @@ fetches the configuration once it is connected. A notification on the stream car
 provider fetch the configuration from the CDN, one fetch at a time. Once a fetch succeeds, it polls every 10 minutes as a safety
 net. It polls every 10 seconds instead while no stream is connected (none is advertised, SSE is disabled, or it
 cannot be reached), and whenever a fetch fails or the configuration cannot be applied, even with the stream
-connected. A stream that cannot be opened never fails the provider; it keeps being retried.
+connected. A stream that cannot be opened or that drops never fails the provider; it keeps being retried, and
+every reconnect fetches the configuration once to catch up.
 
 ## Contributing
 

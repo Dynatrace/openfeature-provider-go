@@ -5,23 +5,25 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"github.com/launchdarkly/eventsource"
 )
 
 const (
-	// defaultSSEInitialRetry is the delay before the first retry. It doubles after each failure, up to
-	// defaultSSEMaxRetry.
+	// defaultSSEInitialRetry is the first retry delay; the library doubles it up to defaultSSEMaxRetry.
 	defaultSSEInitialRetry = time.Second
 	defaultSSEMaxRetry     = 30 * time.Second
 	// sseJitterRatio randomizes retry delays, so many providers do not reconnect at the same moment after an outage.
 	sseJitterRatio = 0.5
 	// sseIdleTimeout is how long nothing at all may arrive before we treat the connection as dead and reconnect.
 	sseIdleTimeout = 150 * time.Second
+	// defaultSSEBackoffResetAfter is how long the stream must have been healthy before the retry delay starts over.
+	defaultSSEBackoffResetAfter = 60 * time.Second
 
 	// sseDrainLimit is the longest we wait for the stream to finish closing; after that we give up on it.
 	sseDrainLimit = 2 * time.Second
@@ -38,6 +40,8 @@ type SSEOptions struct {
 	// doubles up to MaxRetry.
 	InitialRetry time.Duration
 	MaxRetry     time.Duration
+	// BackoffResetAfter is how long the stream must have been healthy before the delay starts over at InitialRetry.
+	BackoffResetAfter time.Duration
 }
 
 func (o SSEOptions) withDefaults() SSEOptions {
@@ -50,31 +54,52 @@ func (o SSEOptions) withDefaults() SSEOptions {
 	if o.MaxRetry < o.InitialRetry {
 		o.MaxRetry = max(defaultSSEMaxRetry, o.InitialRetry)
 	}
+	if o.BackoffResetAfter <= 0 {
+		o.BackoffResetAfter = defaultSSEBackoffResetAfter
+	}
 	return o
 }
 
 // RunSSE keeps an SSE connection to rawURL open until ctx is cancelled. To shut down, cancel ctx and wait
 // for the returned channel to close.
 //
-// A connection that cannot be opened is retried with growing delays, because the stream is usually only
-// down temporarily. onConnected is called once, on the first successful connection. onMessage is called for
-// every parsed message, whatever its type; it must not block.
+// A connection that cannot be opened, or that drops, is retried by the library with growing delays and never
+// given up, because the stream is usually only down temporarily. onConnected is called on every successful
+// connection, onDisconnected whenever an established connection ends before ctx is cancelled. onMessage is
+// called for every parsed message, whatever its type. None of them may block.
 //
 // rawURL holds the stream credentials in its query, so it is only ever logged in masked form (see MaskURL).
 func RunSSE(
-	ctx context.Context, rawURL string, opts SSEOptions, onConnected func(), onMessage func(SSEMessage),
+	ctx context.Context, rawURL string, opts SSEOptions,
+	onConnected, onDisconnected func(), onMessage func(SSEMessage),
 ) <-chan struct{} {
 	opts = opts.withDefaults()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		stream := connectWithRetry(ctx, rawURL, opts)
-		if stream == nil {
-			return
+		var connected atomic.Bool
+		markConnected := func() {
+			if connected.Swap(true) {
+				return
+			}
+			slog.Info("sse: connected", "url", MaskURL(rawURL))
+			if onConnected != nil {
+				onConnected()
+			}
 		}
-		slog.Info("sse: connected", "url", MaskURL(rawURL))
-		if onConnected != nil {
-			onConnected()
+		markDisconnected := func(err error) {
+			if !connected.Swap(false) {
+				slog.Warn("sse: connection failed; retrying", "url", MaskURL(rawURL), "error", describeError(err))
+				return
+			}
+			slog.Warn("sse: disconnected; reconnecting", "url", MaskURL(rawURL), "error", describeError(err))
+			if onDisconnected != nil {
+				onDisconnected()
+			}
+		}
+		stream, err := subscribe(ctx, rawURL, opts, markConnected, markDisconnected)
+		if err != nil {
+			return
 		}
 		consumeUntilDone(ctx, stream, onMessage)
 		slog.Info("sse: closed", "url", MaskURL(rawURL))
@@ -82,66 +107,62 @@ func RunSSE(
 	return done
 }
 
-// connectWithRetry opens the stream, retrying until it connects or ctx is cancelled (then it returns nil).
-// We retry ourselves because the library's own first-connection retry cannot be interrupted.
-func connectWithRetry(ctx context.Context, rawURL string, opts SSEOptions) *eventsource.Stream {
-	delay := opts.InitialRetry
-	for attempt := 1; ; attempt++ {
-		stream, err := subscribe(ctx, rawURL, opts)
-		if err == nil {
-			return stream
-		}
-		if ctx.Err() != nil {
-			return nil
-		}
-		wait := withSSEJitter(delay)
-		slog.Warn("sse: connection failed; retrying", "url", MaskURL(rawURL), "attempt", attempt,
-			"retry_in", wait, "error", describeError(err))
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(wait):
-		}
-		delay = min(delay*2, opts.MaxRetry)
-	}
-}
-
-// withSSEJitter shortens d by a random share of up to sseJitterRatio, like the library does for its own retries,
-// because our first-connection retries would otherwise all fire at the same moment after an outage.
-func withSSEJitter(d time.Duration) time.Duration {
-	spread := int64(float64(d) * sseJitterRatio)
-	if spread <= 0 {
-		return d
-	}
-	return d - time.Duration(rand.Int64N(spread))
-}
-
-// subscribe opens the stream once; after that the library reconnects on its own. The library also watches
-// ctx: once it is cancelled, the stream closes itself and the error handler is no longer called.
-func subscribe(ctx context.Context, rawURL string, opts SSEOptions) (*eventsource.Stream, error) {
+// subscribe opens the stream and leaves retries to the library; it has no reconnect hook, so the transport reports
+// each accepted connection.
+func subscribe(
+	ctx context.Context, rawURL string, opts SSEOptions, onAccepted func(), onError func(error),
+) (*eventsource.Stream, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	return eventsource.SubscribeWithRequestAndOptions(req,
-		eventsource.StreamOptionHTTPClient(opts.Client),
+		eventsource.StreamOptionHTTPClient(withNotifyingTransport(opts.Client, onAccepted)),
 		eventsource.StreamOptionReadTimeout(sseIdleTimeout),
+		eventsource.StreamOptionCanRetryFirstConnection(-1),
 		eventsource.StreamOptionInitialRetry(opts.InitialRetry),
 		eventsource.StreamOptionUseBackoff(opts.MaxRetry),
 		eventsource.StreamOptionUseJitter(sseJitterRatio),
-		// the handler replaces the Errors channel, so nothing needs draining; it only logs
+		eventsource.StreamOptionRetryResetInterval(opts.BackoffResetAfter),
+		// the handler replaces the Errors channel, so nothing needs draining
 		eventsource.StreamOptionErrorHandler(func(err error) eventsource.StreamErrorHandlerResult {
-			slog.Warn("sse: stream error; the stream reconnects on its own", "url", MaskURL(rawURL), "error", describeError(err))
+			onError(err)
 			return eventsource.StreamErrorHandlerResult{}
 		}),
 	)
 }
 
-// consumeUntilDone handles messages until ctx is cancelled, then waits for the stream to close, so the
-// connection is gone when RunSSE returns. The wait is bounded so Shutdown cannot hang.
-func consumeUntilDone(ctx context.Context, stream *eventsource.Stream, onMessage func(SSEMessage)) {
+// withNotifyingTransport copies client so its transport calls onAccepted on each 200 (the library's only success).
+func withNotifyingTransport(client *http.Client, onAccepted func()) *http.Client {
+	hooked := *client
+	base := hooked.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	hooked.Transport = notifyingTransport{base: base, onAccepted: onAccepted}
+	return &hooked
+}
+
+// notifyingTransport is an http.RoundTripper that observes responses and passes everything through unchanged.
+type notifyingTransport struct {
+	base       http.RoundTripper
+	onAccepted func()
+}
+
+func (t notifyingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusOK {
+		t.onAccepted()
+	}
+	return resp, err
+}
+
+// consumeUntilDone handles messages until the stream ends by itself (true) or ctx is cancelled (false). On
+// cancel it waits for the stream to close, so the connection is gone when RunSSE returns; the wait is bounded
+// so Shutdown cannot hang.
+func consumeUntilDone(ctx context.Context, stream *eventsource.Stream, onMessage func(SSEMessage)) bool {
 	if handleUntilDone(ctx, stream.Events, onMessage) {
-		return // the stream ended by itself
+		return true
 	}
 	// the library already closes the stream when ctx is cancelled; Close is idempotent and makes that explicit
 	stream.Close()
@@ -150,6 +171,7 @@ func consumeUntilDone(ctx context.Context, stream *eventsource.Stream, onMessage
 	if !drainEvents(stream.Events, limit.C) {
 		slog.Warn("sse: stream did not finish closing; abandoning it")
 	}
+	return false
 }
 
 // handleUntilDone handles messages until the channel closes (true) or ctx is cancelled (false).
@@ -220,7 +242,20 @@ func describeError(err error) string {
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return fmt.Sprintf("%s %s: %v", urlErr.Op, MaskURL(urlErr.URL), urlErr.Err)
+		return fmt.Sprintf("%s %s: %s", urlErr.Op, MaskURL(urlErr.URL), describeTransportError(urlErr.Err))
 	}
 	return err.Error()
+}
+
+// describeTransportError logs other errors by type only, since some (e.g. a bad redirect Location) quote credentials.
+func describeTransportError(err error) string {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Error()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return fmt.Sprintf("%T", err)
 }
