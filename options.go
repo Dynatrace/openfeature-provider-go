@@ -3,6 +3,7 @@ package dynatrace
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -14,6 +15,7 @@ const (
 	envSDKKey        = "DT_FM_SDK_KEY"
 	envConfigOrigin  = "DT_FM_CONFIG_ORIGIN"
 	envMetricsOrigin = "DT_FM_METRICS_ORIGIN"
+	envSSEDisabled   = "DT_FM_SSE_DISABLED"
 )
 
 var keyPattern = regexp.MustCompile(
@@ -103,6 +105,22 @@ func resolveOption(code, envVar string, lookupEnv func(string) (string, bool)) (
 		}
 	}
 	return "", false
+}
+
+// resolveSSEDisabled applies code > env > default. Only "true" (any case) in the env var disables SSE; a value
+// that is neither true nor false is ignored with a warning (provider-env-config RFC).
+func resolveSSEDisabled(disabledInCode bool, lookupEnv func(string) (string, bool)) bool {
+	if disabledInCode {
+		return true
+	}
+	v, _ := resolveOption("", envSSEDisabled, lookupEnv)
+	switch {
+	case strings.EqualFold(v, "true"):
+		return true
+	case v != "" && !strings.EqualFold(v, "false"):
+		slog.Warn("ignoring invalid env value; expected true or false", "env", envSSEDisabled, "value", v)
+	}
+	return false
 }
 
 func resolveOriginOption(code, envVar, field string, lookupEnv func(string) (string, bool)) (string, error) {

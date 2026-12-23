@@ -174,7 +174,7 @@ func WithMetricsFlushInterval(d time.Duration) ProviderOption {
 
 // NewProvider creates a DynatraceProvider for the given SDK key.
 // An empty sdkKey falls back to the DT_FM_SDK_KEY env var. Options left unset fall back to their
-// env vars (DT_FM_CONFIG_ORIGIN, DT_FM_METRICS_ORIGIN), read once here.
+// env vars (DT_FM_CONFIG_ORIGIN, DT_FM_METRICS_ORIGIN, DT_FM_SSE_DISABLED), read once here.
 // The key is validated immediately; an error is returned if it is missing or its format is invalid.
 func NewProvider(sdkKey string, opts ...ProviderOption) (*DynatraceProvider, error) {
 	zapLog := zap.NewNop()
@@ -202,6 +202,7 @@ func NewProvider(sdkKey string, opts ...ProviderOption) (*DynatraceProvider, err
 	if err != nil {
 		return nil, err
 	}
+	p.sseDisabled = resolveSSEDisabled(p.sseDisabled, p.lookupEnv)
 	// a fetch must never outlive its poll interval (providers.md 2.1); only checked with the default client, since a custom one owns its timeout
 	if p.httpClient == nil && p.pollInterval <= internal.MaxFetchDuration() {
 		return nil, fmt.Errorf(
@@ -250,6 +251,9 @@ func (p *DynatraceProvider) Hooks() []openfeature.Hook {
 // rejected in NewProvider, before any network activity.
 func (p *DynatraceProvider) Init(_ openfeature.EvaluationContext) error {
 	slog.Info("initializing dynatrace provider", "key", p.config.publicKey())
+	if p.sseDisabled {
+		slog.Debug("sse disabled by configuration; polling only")
+	}
 
 	body, initErr := p.loadInitialConfig()
 	if initErr != nil {
