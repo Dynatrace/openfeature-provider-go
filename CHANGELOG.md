@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.1](https://github.com/Dynatrace/openfeature-provider-go/compare/v0.3.0...v0.3.1) (2026-12-23)
+
+
+### ✨ New Features
+
+* **sse:** lifecycle and respective provider state. ref:AI-982 ([#64](https://github.com/Dynatrace/openfeature-provider-go/issues/64)) ([0997748](https://github.com/Dynatrace/openfeature-provider-go/commit/09977485b9c371a9ecd95e1d7893b4d106c93416))
+* **sse:** message handling and single-flight. ref:AI-982 ([#48](https://github.com/Dynatrace/openfeature-provider-go/issues/48)) ([e8d0f3f](https://github.com/Dynatrace/openfeature-provider-go/commit/e8d0f3fe43e9debea0e3bd2cf1ff5e5aa5793329))
+* **sse:** open SSE stream. ref:AI-982 ([#28](https://github.com/Dynatrace/openfeature-provider-go/issues/28)) ([a8a8bb6](https://github.com/Dynatrace/openfeature-provider-go/commit/a8a8bb6269f83b2638d67ad2bd37af8351c3b96a))
+* **sse:** relax polling when the SSE stream connects. ref:AI-982 ([#36](https://github.com/Dynatrace/openfeature-provider-go/issues/36)) ([4d9953f](https://github.com/Dynatrace/openfeature-provider-go/commit/4d9953fdb7438abdfac27e32502c26a665ddb1dc))
+
+
+### 🐛 Bug Fixes
+
+* **deps:** bump github.com/klauspost/compress from 1.18.7 to 1.20.2 in /e2e ([#60](https://github.com/Dynatrace/openfeature-provider-go/issues/60)) ([d66865d](https://github.com/Dynatrace/openfeature-provider-go/commit/d66865dd8c896b398f0495e22e68fae3c40a9cbc))
+* **deps:** bump the minor-and-patch group across 2 directories with 1 update ([#61](https://github.com/Dynatrace/openfeature-provider-go/issues/61)) ([934e9e6](https://github.com/Dynatrace/openfeature-provider-go/commit/934e9e67e05a2d7fcd6a63d0568878ee129cffa8))
+
+
+### 🧹 Chore
+
+* remove one-off release-as overrides ([#56](https://github.com/Dynatrace/openfeature-provider-go/issues/56)) ([c7c0dc4](https://github.com/Dynatrace/openfeature-provider-go/commit/c7c0dc41d4472f32564636cbe6a76fc545df7866))
+
 ## [0.3.0](https://github.com/Dynatrace/openfeature-provider-go/compare/v0.2.0-alpha...v0.3.0) (2026-12-03)
 
 
