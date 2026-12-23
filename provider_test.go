@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -605,4 +606,30 @@ func TestProvider_RejectedConfig_DoesNotCacheValidators(t *testing.T) {
 	assert.Eventually(t, p.isReady, 5*time.Second, 50*time.Millisecond,
 		"provider must refetch unconditionally and recover on the valid config")
 	assert.True(t, p.BooleanEvaluation(context.Background(), "my-bool", false, nil).Value)
+}
+
+// a deferred re-fetch can race the commit of the fetch before it, so a 200 older than the applied config must not apply
+func TestProvider_OlderConfigIsNotApplied(t *testing.T) {
+	applied := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", applied.Format(http.TimeFormat))
+		fmt.Fprint(w, testFlagJSON)
+	}))
+	defer srv.Close()
+	p, err := NewProvider(validSDKKey, WithConfigOrigin(srv.URL), WithHTTPClient(srv.Client()), withPollInterval(time.Hour))
+	require.NoError(t, err)
+	require.NoError(t, p.Init(openfeature.NewEvaluationContext("", nil)))
+	defer p.Shutdown()
+
+	offJSON := strings.Replace(testFlagJSON, `"defaultVariant": "on"`, `"defaultVariant": "off"`, 1)
+	myBool := func() bool { return p.BooleanEvaluation(context.Background(), "my-bool", true, nil).Value }
+	result := func(at time.Time) internal.FetchResult {
+		return internal.FetchResult{Status: http.StatusOK, Body: offJSON, LastModified: at.Format(http.TimeFormat)}
+	}
+
+	p.successChan <- result(applied.Add(-time.Hour))
+	assert.Never(t, func() bool { return !myBool() }, 200*time.Millisecond, 10*time.Millisecond,
+		"an older config must not replace the applied one")
+	p.successChan <- result(applied.Add(time.Hour))
+	assert.Eventually(t, func() bool { return !myBool() }, time.Second, 10*time.Millisecond, "a newer config applies")
 }

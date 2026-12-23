@@ -611,6 +611,13 @@ func (p *DynatraceProvider) commitFlags(result internal.FetchResult) ([]string, 
 	return keys, nil
 }
 
+// isNewerThanApplied reports whether result's Last-Modified is newer than the applied config's; a result
+// without a parseable one counts as newer.
+func (p *DynatraceProvider) isNewerThanApplied(result internal.FetchResult) bool {
+	t, ok := internal.ParseHTTPDate(result.LastModified)
+	return !ok || p.fetcher.IsNewerThanCommitted(t.Unix())
+}
+
 // flagsByKey returns the store's flags keyed by flag key, or nil on read failure.
 func flagsByKey(s *store.Store) map[string]model.Flag {
 	if s == nil {
@@ -719,7 +726,10 @@ func (p *DynatraceProvider) stateLoop() {
 				return
 			}
 			var changed []string
-			if result.Body != "" {
+			if result.Body != "" && !p.isNewerThanApplied(result) {
+				// a deferred re-fetch can go out before the previous fetch's result is committed, so it may bring back an older config
+				slog.Debug("ignoring a fetched config that is not newer than the applied one")
+			} else if result.Body != "" {
 				keys, err := p.commitFlags(result)
 				if err != nil {
 					fail("failed to store flags: " + err.Error())
