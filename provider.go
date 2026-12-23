@@ -420,8 +420,7 @@ func (p *DynatraceProvider) onSSEDisconnected(s *sseStream) {
 	}
 }
 
-// setSSEConnectedLocked records whether the stream is connected and reports whether that changed. Losing the
-// stream switches to the fast cadence at once; a new connection waits for a successful fetch to relax it.
+// setSSEConnectedLocked records the connection state and reports a change; a drop speeds polling up at once.
 // Callers must hold sseMu.
 func (p *DynatraceProvider) setSSEConnectedLocked(connected bool) bool {
 	if p.sseConnected == connected {
@@ -614,8 +613,7 @@ func (p *DynatraceProvider) commitFlags(result internal.FetchResult) ([]string, 
 	return keys, nil
 }
 
-// isNewerThanApplied reports whether result's Last-Modified is newer than the applied config's; a result
-// without a parseable one counts as newer.
+// isNewerThanApplied reports whether result is newer than the applied config; no Last-Modified counts as newer.
 func (p *DynatraceProvider) isNewerThanApplied(result internal.FetchResult) bool {
 	t, ok := internal.ParseHTTPDate(result.LastModified)
 	return !ok || p.fetcher.IsNewerThanCommitted(t.Unix())
@@ -730,7 +728,7 @@ func (p *DynatraceProvider) stateLoop() {
 			}
 			var changed []string
 			if result.Body != "" && !p.isNewerThanApplied(result) {
-				// a deferred re-fetch can go out before the previous fetch's result is committed, so it may bring back an older config
+				// a deferred re-fetch can go out before the prior result is committed and bring back an older config
 				slog.Debug("ignoring a fetched config that is not newer than the applied one")
 			} else if result.Body != "" {
 				keys, err := p.commitFlags(result)

@@ -107,8 +107,7 @@ func resolveOption(code, envVar string, lookupEnv func(string) (string, bool)) (
 	return "", false
 }
 
-// resolveSSEDisabled applies code > env > default. Only "true" (any case) in the env var disables SSE; a value
-// that is neither true nor false is ignored with a warning (provider-env-config RFC).
+// resolveSSEDisabled applies code > env > default; only "true" disables, other non-false values warn (env-config RFC).
 func resolveSSEDisabled(disabledInCode bool, lookupEnv func(string) (string, bool)) bool {
 	if disabledInCode {
 		return true

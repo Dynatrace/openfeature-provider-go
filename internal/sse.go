@@ -15,8 +15,7 @@ import (
 )
 
 const (
-	// defaultSSEInitialRetry is the delay before the first retry. The library doubles it after each failure, up
-	// to defaultSSEMaxRetry.
+	// defaultSSEInitialRetry is the first retry delay; the library doubles it up to defaultSSEMaxRetry.
 	defaultSSEInitialRetry = time.Second
 	defaultSSEMaxRetry     = 30 * time.Second
 	// sseJitterRatio randomizes retry delays, so many providers do not reconnect at the same moment after an outage.
@@ -108,9 +107,8 @@ func RunSSE(
 	return done
 }
 
-// subscribe opens the stream and leaves retrying to the library, which keeps reconnecting until ctx is
-// cancelled. The library reports no successful (re)connect, so a transport wrapper observes each accepted
-// response instead; the error handler sees every failure, before or after connecting.
+// subscribe opens the stream and leaves retries to the library; it has no reconnect hook, so the transport reports
+// each accepted connection.
 func subscribe(
 	ctx context.Context, rawURL string, opts SSEOptions, onAccepted func(), onError func(error),
 ) (*eventsource.Stream, error) {
@@ -134,8 +132,7 @@ func subscribe(
 	)
 }
 
-// withNotifyingTransport returns a copy of client whose transport calls onAccepted for every 200 response, the only
-// status the library accepts as a connection.
+// withNotifyingTransport copies client so its transport calls onAccepted on each 200 (the library's only success).
 func withNotifyingTransport(client *http.Client, onAccepted func()) *http.Client {
 	hooked := *client
 	base := hooked.Transport
@@ -146,8 +143,7 @@ func withNotifyingTransport(client *http.Client, onAccepted func()) *http.Client
 	return &hooked
 }
 
-// notifyingTransport is an http.RoundTripper that only observes responses; requests and responses pass through
-// unchanged.
+// notifyingTransport is an http.RoundTripper that observes responses and passes everything through unchanged.
 type notifyingTransport struct {
 	base       http.RoundTripper
 	onAccepted func()
@@ -251,8 +247,7 @@ func describeError(err error) string {
 	return err.Error()
 }
 
-// describeTransportError keeps only network errors and timeouts verbatim; others, such as an unparseable redirect
-// Location, can quote a URL with its credentials, so only their type is logged.
+// describeTransportError logs other errors by type only, since some (e.g. a bad redirect Location) quote credentials.
 func describeTransportError(err error) string {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {

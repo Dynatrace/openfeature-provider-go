@@ -934,8 +934,7 @@ func assertCadenceNear(measuredMs int64, expected time.Duration, what string) er
 }
 
 // totalRequests returns the CDN requests received since the mock was reset, or requestCountUnavailable if it cannot be read.
-// Baselines are read with mock.countCDNRequests instead, so an unavailable count fails the step rather than
-// matching a later one.
+// Baselines use mock.countCDNRequests instead, so an unavailable count fails the step.
 func totalRequests() int {
 	n, err := mock.countCDNRequests()
 	if err != nil {
