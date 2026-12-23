@@ -80,6 +80,7 @@ provider, err := dynatrace.NewProvider(
 | `DT_FM_SDK_KEY` | `sdkKey` argument (pass `""` to use the env var) |
 | `DT_FM_CONFIG_ORIGIN` | `WithConfigOrigin` |
 | `DT_FM_METRICS_ORIGIN` | `WithMetricsOrigin` |
+| `DT_FM_SSE_DISABLED` | `WithSSEDisabled` (`true` / `false`, case-insensitive) |
 
 > **Note:** if `WithConfigOrigin` is set, carefully consider whether `WithMetricsOrigin` should be set too; an SDK proxy or custom host typically serves both.
 

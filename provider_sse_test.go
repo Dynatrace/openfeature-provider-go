@@ -539,9 +539,9 @@ func TestProvider_SSE_CallbacksOfAReplacedStreamAreIgnored(t *testing.T) {
 	p.onSSEMessage(replaced, internal.SSEMessage{Type: internal.SSETypeRefetchConfig})
 	p.onSSEConnected(replaced)
 
-	p.cadenceMu.Lock()
+	p.sseMu.Lock()
 	connected := p.sseConnected
-	p.cadenceMu.Unlock()
+	p.sseMu.Unlock()
 	assert.True(t, connected, "a replaced stream's disconnect must not change the cadence")
 	assert.Never(t, func() bool { return env.configRequests.Load() > 2 }, 300*time.Millisecond, sseTestStep,
 		"a replaced stream's message or connect must not fetch")

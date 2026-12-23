@@ -226,6 +226,34 @@ func TestNewProvider_Env_EmptyTreatedAsUnset(t *testing.T) {
 	}
 }
 
+func TestNewProvider_Env_SSEDisabled(t *testing.T) {
+	cases := []struct {
+		env  string
+		want bool
+	}{
+		{"true", true},
+		{"TRUE", true},
+		{" true ", true},
+		{"false", false},
+		{"", false},
+		// neither true nor false: ignored with a warning
+		{"yes", false},
+		{"1", false},
+	}
+	for _, c := range cases {
+		t.Run(strconv.Quote(c.env), func(t *testing.T) {
+			p, err := NewProvider(validSDKKey, envMap(map[string]string{envSSEDisabled: c.env}))
+			require.NoError(t, err)
+			assert.Equal(t, c.want, p.sseDisabled)
+		})
+	}
+	t.Run("code wins", func(t *testing.T) {
+		p, err := NewProvider(validSDKKey, WithSSEDisabled(), envMap(map[string]string{envSSEDisabled: "false"}))
+		require.NoError(t, err)
+		assert.True(t, p.sseDisabled)
+	})
+}
+
 func TestNewProvider_Env_InvalidValueFails(t *testing.T) {
 	cases := []struct {
 		name   string

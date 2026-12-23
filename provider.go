@@ -61,9 +61,6 @@ type DynatraceProvider struct {
 	// sseConnectedPollInterval is the poll cadence while the SSE stream is connected and the last fetch
 	// succeeded; pollInterval applies otherwise
 	sseConnectedPollInterval time.Duration
-	cadenceMu                sync.Mutex
-	sseConnected             bool
-	currentInterval          time.Duration
 
 	state             atomic.Pointer[openfeature.State]
 	successChan       chan internal.FetchResult
@@ -72,8 +69,10 @@ type DynatraceProvider struct {
 	pollCancel        context.CancelFunc
 	pollDoneChan      <-chan struct{}
 	sseDisabled       bool
-	sseMu             sync.Mutex
+	sseMu             sync.Mutex // guards the stream fields and the poll cadence they select
 	sse               *sseStream
+	sseConnected      bool
+	currentInterval   time.Duration
 	sseRetry          internal.SSEOptions
 	sseStopped        bool
 	sseUnusableLogged bool
@@ -175,7 +174,7 @@ func WithMetricsFlushInterval(d time.Duration) ProviderOption {
 
 // NewProvider creates a DynatraceProvider for the given SDK key.
 // An empty sdkKey falls back to the DT_FM_SDK_KEY env var. Options left unset fall back to their
-// env vars (DT_FM_CONFIG_ORIGIN, DT_FM_METRICS_ORIGIN), read once here.
+// env vars (DT_FM_CONFIG_ORIGIN, DT_FM_METRICS_ORIGIN, DT_FM_SSE_DISABLED), read once here.
 // The key is validated immediately; an error is returned if it is missing or its format is invalid.
 func NewProvider(sdkKey string, opts ...ProviderOption) (*DynatraceProvider, error) {
 	zapLog := zap.NewNop()
@@ -203,6 +202,7 @@ func NewProvider(sdkKey string, opts ...ProviderOption) (*DynatraceProvider, err
 	if err != nil {
 		return nil, err
 	}
+	p.sseDisabled = resolveSSEDisabled(p.sseDisabled, p.lookupEnv)
 	// a fetch must never outlive its poll interval (providers.md 2.1); only checked with the default client, since a custom one owns its timeout
 	if p.httpClient == nil && p.pollInterval <= internal.MaxFetchDuration() {
 		return nil, fmt.Errorf(
@@ -251,6 +251,9 @@ func (p *DynatraceProvider) Hooks() []openfeature.Hook {
 // rejected in NewProvider, before any network activity.
 func (p *DynatraceProvider) Init(_ openfeature.EvaluationContext) error {
 	slog.Info("initializing dynatrace provider", "key", p.config.publicKey())
+	if p.sseDisabled {
+		slog.Debug("sse disabled by configuration; polling only")
+	}
 
 	body, initErr := p.loadInitialConfig()
 	if initErr != nil {
@@ -350,7 +353,7 @@ func (p *DynatraceProvider) swapSSE(body string) *sseStream {
 		p.sse = p.openSSE(sseURL)
 	}
 	if old != nil {
-		p.setSSEConnected(false)
+		p.setSSEConnectedLocked(false)
 	}
 	return old
 }
@@ -401,7 +404,7 @@ func (p *DynatraceProvider) onSSEConnected(s *sseStream) {
 		return
 	}
 	slog.Info("sse connected; fetching to catch up")
-	p.setSSEConnected(true)
+	p.setSSEConnectedLocked(true)
 	p.poller.RequestOutOfBandFetch(0, false)
 }
 
@@ -412,16 +415,14 @@ func (p *DynatraceProvider) onSSEDisconnected(s *sseStream) {
 	if !p.lockIfCurrent(s) {
 		return
 	}
-	if p.setSSEConnected(false) {
+	if p.setSSEConnectedLocked(false) {
 		slog.Warn("sse disconnected; polling at the fast cadence until it reconnects", "interval", p.pollInterval)
 	}
 }
 
-// setSSEConnected records whether the stream is connected and reports whether that changed. Losing the
-// stream switches to the fast cadence at once; a new connection waits for a successful fetch to relax it.
-func (p *DynatraceProvider) setSSEConnected(connected bool) bool {
-	p.cadenceMu.Lock()
-	defer p.cadenceMu.Unlock()
+// setSSEConnectedLocked records the connection state and reports a change; a drop speeds polling up at once.
+// Callers must hold sseMu.
+func (p *DynatraceProvider) setSSEConnectedLocked(connected bool) bool {
 	if p.sseConnected == connected {
 		return false
 	}
@@ -434,8 +435,8 @@ func (p *DynatraceProvider) setSSEConnected(connected bool) bool {
 
 // onFetchOutcome picks the cadence after a fetch: relaxed only if it succeeded while SSE is connected.
 func (p *DynatraceProvider) onFetchOutcome(ok bool) {
-	p.cadenceMu.Lock()
-	defer p.cadenceMu.Unlock()
+	p.sseMu.Lock()
+	defer p.sseMu.Unlock()
 	want := p.pollInterval
 	if ok && p.sseConnected {
 		want = p.sseConnectedPollInterval
@@ -443,6 +444,7 @@ func (p *DynatraceProvider) onFetchOutcome(ok bool) {
 	p.setPollIntervalLocked(want)
 }
 
+// setPollIntervalLocked switches the poller to want unless it already runs at it. Callers must hold sseMu.
 func (p *DynatraceProvider) setPollIntervalLocked(want time.Duration) {
 	if want == p.currentInterval {
 		return
@@ -611,6 +613,12 @@ func (p *DynatraceProvider) commitFlags(result internal.FetchResult) ([]string, 
 	return keys, nil
 }
 
+// isNewerThanApplied reports whether result is newer than the applied config; no Last-Modified counts as newer.
+func (p *DynatraceProvider) isNewerThanApplied(result internal.FetchResult) bool {
+	t, ok := internal.ParseHTTPDate(result.LastModified)
+	return !ok || p.fetcher.IsNewerThanCommitted(t.Unix())
+}
+
 // flagsByKey returns the store's flags keyed by flag key, or nil on read failure.
 func flagsByKey(s *store.Store) map[string]model.Flag {
 	if s == nil {
@@ -719,7 +727,10 @@ func (p *DynatraceProvider) stateLoop() {
 				return
 			}
 			var changed []string
-			if result.Body != "" {
+			if result.Body != "" && !p.isNewerThanApplied(result) {
+				// a deferred re-fetch can go out before the prior result is committed and bring back an older config
+				slog.Debug("ignoring a fetched config that is not newer than the applied one")
+			} else if result.Body != "" {
 				keys, err := p.commitFlags(result)
 				if err != nil {
 					fail("failed to store flags: " + err.Error())

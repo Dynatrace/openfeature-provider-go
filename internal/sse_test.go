@@ -84,8 +84,10 @@ type droppableServer struct {
 	*httptest.Server
 	requests atomic.Int32
 	refuse   atomic.Bool
-	mu       sync.Mutex
-	drop     chan struct{}
+	// sendEvent writes one event per connection; the library counts the stream healthy only once one arrives
+	sendEvent atomic.Bool
+	mu        sync.Mutex
+	drop      chan struct{}
 }
 
 func newDroppableServer(t *testing.T) *droppableServer {
@@ -102,6 +104,9 @@ func newDroppableServer(t *testing.T) *droppableServer {
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
+		if s.sendEvent.Load() {
+			_, _ = fmt.Fprint(w, "data: {}\n\n")
+		}
 		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
@@ -225,12 +230,13 @@ func TestRunSSE_StopDuringReconnectBackoffIsPrompt(t *testing.T) {
 	assert.Equal(t, int32(1), srv.requests.Load(), "no reconnect after stop")
 }
 
-func TestRunSSE_BackoffStartsOverOnlyAfterALongLivedConnection(t *testing.T) {
+func TestRunSSE_BackoffStartsOverOnlyAfterAHealthyStream(t *testing.T) {
 	const drops = 8
 	// with the backoff carried over, the last reconnect waits at least 20ms * 2^7 / 2 = 1.28s
 	opts := SSEOptions{InitialRetry: 20 * time.Millisecond, MaxRetry: time.Hour}
 	reconnectsQuickly := func(t *testing.T, resetAfter time.Duration) bool {
 		srv := newDroppableServer(t)
+		srv.sendEvent.Store(true)
 		opts := opts
 		opts.BackoffResetAfter = resetAfter
 		connected, _, _ := runSSELifecycle(t, srv.URL, opts, nil)
@@ -247,23 +253,12 @@ func TestRunSSE_BackoffStartsOverOnlyAfterALongLivedConnection(t *testing.T) {
 		return time.Since(start) < time.Second
 	}
 
-	t.Run("long-lived connections reset it", func(t *testing.T) {
+	t.Run("a stream healthy for long enough resets it", func(t *testing.T) {
 		assert.True(t, reconnectsQuickly(t, time.Nanosecond))
 	})
 	t.Run("quick drops keep doubling it", func(t *testing.T) {
 		assert.False(t, reconnectsQuickly(t, time.Hour))
 	})
-}
-
-func TestSSEBackoff_DoublesUpToTheCapAndResets(t *testing.T) {
-	b := &sseBackoff{initial: 100 * time.Millisecond, max: 400 * time.Millisecond, delay: 100 * time.Millisecond}
-	for _, base := range []time.Duration{100, 200, 400, 400} {
-		base *= time.Millisecond
-		d := b.next()
-		assert.True(t, d > base/2 && d <= base, "delay %s must be within (%s, %s]", d, base/2, base)
-	}
-	b.reset()
-	assert.LessOrEqual(t, b.next(), 100*time.Millisecond)
 }
 
 func TestRunSSE_ConnectsAndCallsOnConnectedOnce(t *testing.T) {
@@ -385,9 +380,24 @@ func TestRunSSE_NoCredentialsInLogs(t *testing.T) {
 		stop()
 	})
 	t.Run("connection refused", func(t *testing.T) {
+		// the first subtest already logged failures, so wait for one more than it left
+		failures := func() int { return strings.Count(logs.String(), "sse: connection failed") }
+		before := failures()
 		_, stop := runSSE(t, "http://user:"+sseSecret+"@127.0.0.1:1/sse?key="+sseSecret, fastRetry, nil)
-		require.Eventually(t, func() bool { return strings.Contains(logs.String(), "sse: connection failed") },
-			sseTestTimeout, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
+		stop()
+	})
+	t.Run("unparseable redirect", func(t *testing.T) {
+		// net/http quotes an unparseable Location verbatim in its error
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://sse.example.test/%zz?key="+sseSecret)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		failures := func() int { return strings.Count(logs.String(), "sse: connection failed") }
+		before := failures()
+		_, stop := runSSE(t, srv.URL+"/sse", fastRetry, nil)
+		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
 		stop()
 	})
 

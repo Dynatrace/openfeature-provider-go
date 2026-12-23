@@ -18,6 +18,7 @@ func TestParseSSEMessage_Accepts(t *testing.T) {
 			SSEMessage{Type: "refetchConfig", LastModified: 1704153600, HasLastModified: true}},
 		{"non-string data is read as flat", `{"type":"refetchConfig","data":{"type":"other"}}`,
 			SSEMessage{Type: "refetchConfig"}},
+		{"null data is read as flat", `{"type":"refetchConfig","data":null}`, SSEMessage{Type: "refetchConfig"}},
 		{"unknown type parses", `{"type":"unknownType"}`, SSEMessage{Type: "unknownType"}},
 		{"no lastModified", `{"type":"refetchConfig"}`, SSEMessage{Type: "refetchConfig"}},
 		{"quoted lastModified is unknown", `{"type":"refetchConfig","lastModified":"1704153600"}`,

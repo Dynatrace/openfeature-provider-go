@@ -459,7 +459,10 @@ func (s *scenario) theServerEmitsAnSSEMessage(payload string) error {
 // cadence, which this scenario exists to measure. So the re-fetch is requested as the SSE handler would.
 func (s *scenario) anSSERefetchIsTriggeredShortlyBeforeTheNextPollTick() error {
 	sleepUntil(s.computeNextTickAtMs() - shortlyBefore.Milliseconds())
-	before := totalRequests()
+	before, err := mock.countCDNRequests()
+	if err != nil {
+		return err
+	}
 	if err := s.requestOutOfBandFetch(); err != nil {
 		return err
 	}
@@ -642,9 +645,16 @@ func (s *scenario) theActivePollIntervalIsTheSSEConnectedPollInterval() error {
 		return fmt.Errorf("expected the catch-up fetch after connecting, saw %d CDN request(s)", totalRequests())
 	}
 	window := sseDisconnectedPollInterval + cadenceTolerance
-	before := totalRequests()
+	before, err := mock.countCDNRequests()
+	if err != nil {
+		return err
+	}
 	time.Sleep(window)
-	if after := totalRequests(); after != before {
+	after, err := mock.countCDNRequests()
+	if err != nil {
+		return err
+	}
+	if after != before {
 		return fmt.Errorf("provider kept fetching within %s (%d new request(s)), so polling did not relax to the %s interval",
 			window, after-before, s.sseConnectedPollInterval)
 	}
@@ -654,7 +664,10 @@ func (s *scenario) theActivePollIntervalIsTheSSEConnectedPollInterval() error {
 // a fetch must arrive within the disconnected cadence; with the stream still counted as connected the next tick
 // would be a whole SSE_CONNECTED_POLL_INTERVAL away
 func (s *scenario) theActivePollIntervalIsTheSSEDisconnectedPollInterval() error {
-	before := totalRequests()
+	before, err := mock.countCDNRequests()
+	if err != nil {
+		return err
+	}
 	if err := waitFor(sseDisconnectedPollInterval+cadenceTolerance, func() bool { return totalRequests() > before }); err != nil {
 		return fmt.Errorf("no CDN request within the %s disconnected poll interval", sseDisconnectedPollInterval)
 	}
@@ -716,7 +729,10 @@ func (s *scenario) theProviderClosesTheSSEConnection() error {
 }
 
 func (s *scenario) aMessageAfterShutdownTriggersNoCDNRequest() error {
-	before := totalRequests()
+	before, err := mock.countCDNRequests()
+	if err != nil {
+		return err
+	}
 	if err := mock.emitSSE(`{"type":"refetchConfig","lastModified":1704153600}`); err != nil {
 		return err
 	}
@@ -918,6 +934,7 @@ func assertCadenceNear(measuredMs int64, expected time.Duration, what string) er
 }
 
 // totalRequests returns the CDN requests received since the mock was reset, or requestCountUnavailable if it cannot be read.
+// Baselines use mock.countCDNRequests instead, so an unavailable count fails the step.
 func totalRequests() int {
 	n, err := mock.countCDNRequests()
 	if err != nil {
