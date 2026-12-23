@@ -387,6 +387,19 @@ func TestRunSSE_NoCredentialsInLogs(t *testing.T) {
 		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
 		stop()
 	})
+	t.Run("unparseable redirect", func(t *testing.T) {
+		// net/http quotes an unparseable Location verbatim in its error
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://sse.example.test/%zz?key="+sseSecret)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		failures := func() int { return strings.Count(logs.String(), "sse: connection failed") }
+		before := failures()
+		_, stop := runSSE(t, srv.URL+"/sse", fastRetry, nil)
+		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
+		stop()
+	})
 
 	out := logs.String()
 	assert.NotContains(t, out, sseSecret, "no log line may carry a stream credential")

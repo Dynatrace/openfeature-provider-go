@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sync/atomic"
@@ -245,7 +246,21 @@ func describeError(err error) string {
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return fmt.Sprintf("%s %s: %v", urlErr.Op, MaskURL(urlErr.URL), urlErr.Err)
+		return fmt.Sprintf("%s %s: %s", urlErr.Op, MaskURL(urlErr.URL), describeTransportError(urlErr.Err))
 	}
 	return err.Error()
+}
+
+// describeTransportError keeps only network errors and timeouts verbatim; others, such as an unparseable redirect
+// Location, can quote a URL with its credentials, so only their type is logged.
+func describeTransportError(err error) string {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Error()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return fmt.Sprintf("%T", err)
 }
