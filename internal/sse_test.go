@@ -380,9 +380,11 @@ func TestRunSSE_NoCredentialsInLogs(t *testing.T) {
 		stop()
 	})
 	t.Run("connection refused", func(t *testing.T) {
+		// the first subtest already logged failures, so wait for one more than it left
+		failures := func() int { return strings.Count(logs.String(), "sse: connection failed") }
+		before := failures()
 		_, stop := runSSE(t, "http://user:"+sseSecret+"@127.0.0.1:1/sse?key="+sseSecret, fastRetry, nil)
-		require.Eventually(t, func() bool { return strings.Contains(logs.String(), "sse: connection failed") },
-			sseTestTimeout, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return failures() > before }, sseTestTimeout, 5*time.Millisecond)
 		stop()
 	})
 
