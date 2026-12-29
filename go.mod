@@ -3,8 +3,8 @@ module github.com/Dynatrace/openfeature-provider-go
 go 1.26.0
 
 require (
-	github.com/launchdarkly/eventsource v1.14.2
-	github.com/open-feature/flagd/core v0.19.3
+	github.com/launchdarkly/eventsource v1.14.3
+	github.com/open-feature/flagd/core v0.20.0
 	github.com/open-feature/go-sdk v1.20.1
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/zap v1.28.0
@@ -20,7 +20,7 @@ require (
 	github.com/hashicorp/go-immutable-radix v1.3.1 // indirect
 	github.com/hashicorp/go-memdb v1.3.5 // indirect
 	github.com/hashicorp/golang-lru v1.0.2 // indirect
-	github.com/open-feature/flagd-schemas v0.2.15 // indirect
+	github.com/open-feature/flagd-schemas v0.2.17 // indirect
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
 	github.com/twmb/murmur3 v1.1.8 // indirect
 	github.com/x448/float16 v0.8.4 // indirect

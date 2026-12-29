@@ -69,8 +69,8 @@ github.com/hashicorp/golang-lru v1.0.2 h1:dV3g9Z/unq5DpblPpw+Oqcv4dU/1omnb4Ok8iP
 github.com/hashicorp/golang-lru v1.0.2/go.mod h1:iADmTwqILo4mZ8BN3D2Q6+9jd8WM5uGBxy+E8yxSoD4=
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/launchdarkly/eventsource v1.14.2 h1:hAMqF1JCKwYH5hvtj2002Z2pgKalgCI+BCfurX5B4ZA=
-github.com/launchdarkly/eventsource v1.14.2/go.mod h1:dU+rZxkPOlGPsyJPpiDqiepAcFwIITDUClY9+A6RrMw=
+github.com/launchdarkly/eventsource v1.14.3 h1:7zQON6qNVXN2iHitakQnVS3GrHt4ZABmkelWwU1+jMs=
+github.com/launchdarkly/eventsource v1.14.3/go.mod h1:dU+rZxkPOlGPsyJPpiDqiepAcFwIITDUClY9+A6RrMw=
 github.com/launchdarkly/go-test-helpers/v3 v3.1.0 h1:E3bxJMzMoA+cJSF3xxtk2/chr1zshl1ZWa0/oR+8bvg=
 github.com/launchdarkly/go-test-helpers/v3 v3.1.0/go.mod h1:Ake5+hZFS/DmIGKx/cizhn5W9pGA7pplcR7xCxWiLIo=
 github.com/lufia/plan9stats v0.0.0-20260330125221-c963978e514e h1:Q6MvJtQK/iRcRtzAscm/zF23XxJlbECiGPyRicsX+Ak=
@@ -99,10 +99,10 @@ github.com/moby/sys/userns v0.1.0 h1:tVLXkFOxVu9A64/yh59slHVv9ahO9UIev4JZusOLG/g
 github.com/moby/sys/userns v0.1.0/go.mod h1:IHUYgu/kao6N8YZlp9Cf444ySSvCmDlmzUcYfDHOl28=
 github.com/moby/term v0.5.2 h1:6qk3FJAFDs6i/q3W/pQ97SX192qKfZgGjCQqfCJkgzQ=
 github.com/moby/term v0.5.2/go.mod h1:d3djjFCrjnB+fl8NJux+EJzu0msscUP+f8it8hPkFLc=
-github.com/open-feature/flagd-schemas v0.2.15 h1:Oztbc2MCX5LUFNhYAVj3A0K2IroK1DzOqwmfcsvaw58=
-github.com/open-feature/flagd-schemas v0.2.15/go.mod h1:C0jnJ4C3j2LzGuqKgLDdTsdfKEWQp6sOHZyxu3QohFU=
-github.com/open-feature/flagd/core v0.19.3 h1:XI4/MyyljPfW5Eo0fHXIrg2PxPvlmMKPVAhX6OUO8ck=
-github.com/open-feature/flagd/core v0.19.3/go.mod h1:maIUkmmUKmqwmvqYzaNX/RgxiH8twRTy6O30AUjGCCQ=
+github.com/open-feature/flagd-schemas v0.2.17 h1:du5Vr8q/vbmL+Wo8V4EvHfwSLvzd0icvSJwUait1lNI=
+github.com/open-feature/flagd-schemas v0.2.17/go.mod h1:C0jnJ4C3j2LzGuqKgLDdTsdfKEWQp6sOHZyxu3QohFU=
+github.com/open-feature/flagd/core v0.20.0 h1:xYS90mQB2JHmDQYAJNG01PjH2wtdgNpe9bVk+985mzY=
+github.com/open-feature/flagd/core v0.20.0/go.mod h1:VNK6i8NiLhob8zAoZzjGAWZRHfMWPzBCNDe/Al5fJwg=
 github.com/open-feature/go-sdk v1.20.1 h1:HXSvpFCPBh+JOZbky2vW9wxT+GObZSJiHgIzPQ+hs/Q=
 github.com/open-feature/go-sdk v1.20.1/go.mod h1:Oav12dNgWWmBwmuGSE7ZghgMOcAzx9oN2QJwRENHzBM=
 github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=
